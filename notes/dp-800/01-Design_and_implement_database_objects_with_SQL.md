@@ -62,9 +62,55 @@ It is fully managed PaaS database (enterprise-grade performance and availability
 - network isolation: [virtual network integration](https://learn.microsoft.com/en-us/azure/azure-sql/managed-instance/connectivity-architecture-overview) provides security isolation
 - PaaS benefits: its capabilities handle backups, high availability, maintenance
 
-### Managed Instance
+### Best for most lift-and-shift migrations to the cloud
+- fully managed service for both single instance and instance pool
+  - [managed instance link](https://learn.microsoft.com/en-us/azure/azure-sql/managed-instance/managed-instance-link-feature-overview) uses distributed availability groups to synchronize data from sql server to azure, enabling
+    - hybrid scenarios
+    - read offloading
+    - disaster recovery
+    - minimal downtime migrations
+  - [in-memory otp](https://learn.microsoft.com/en-us/azure/azure-sql/managed-instance/in-memory-oltp-overview) enables memory-optimized tables and natively complied stored procedures for latency sensitive workloads
+- single instance
+  - sql server surface area
+  - virtual network support
+- instance pool
+  - resource sharing between multiple instances
+  - simplified performance management
+  - features
+    - SQL server agent
+    - Service broker
+    - linked servers
+    - cross database queries with three-part naming
+    - database mail
 
+## [SQL server on Azure virtual machine](https://learn.microsoft.com/en-us/azure/azure-sql/virtual-machines/windows/sql-server-on-azure-vm-iaas-what-is-overview)
+- IaaS service provides
+  - control sql server instance
+  - database engine configuration
+  - OS configuration
+    - OS version is customized to offer maximum compatibility for software requirement 
+- [SQL IaaS agent extension](https://learn.microsoft.com/en-us/azure/azure-sql/virtual-machines/windows/sql-server-iaas-agent-extension-automate-management) unlocks management capabilities
+  - automated backups
+  - automatic patching during maintenance windows
+  - Azure Key Vault integration
+  - tempdb configuration through Azure portal
+  - validation: [SQL best practices assessment](https://learn.microsoft.com/en-us/azure/azure-sql/virtual-machines/windows/sql-assessment-for-sql-vm) compares current configuration against recommended settings
+  - I/O performance analysis: identify storage bottlenecks
+  - high availability:
+    - [always on availability groups](https://learn.microsoft.com/en-us/azure/azure-sql/virtual-machines/windows/availability-group-overview)
+    - [failover cluster instances](https://learn.microsoft.com/en-us/azure/azure-sql/virtual-machines/windows/failover-cluster-instance-overview) with full control over replica placement and failover behaviour 
 
+## [SQL database in Microsoft Fabric](https://learn.microsoft.com/en-us/fabric/database/sql/overview)
+- use the same SQL database engine as Azure SQL database
+  - OLTP capabilities with built-in analytics integration
+  - eliminating traditional separation between operational and analytical data stores
+- automatically integrates with Fabric's analytics ecosystem
+- [automatic mirroring](https://learn.microsoft.com/en-us/fabric/database/sql/mirroring-overview) replicates changes from operational tables into OneLake as Delta Parquet files, so no slow down in transaction processing
+- Fabric synchronizes changes in data without requiring ETL pipelines, triggers, extra configuration, meaning newly created table available for read-only analytics view through [SQL analytics endpoint](https://learn.microsoft.com/en-us/fabric/database/sql/sql-analytics-endpoint)
+- query across multiple data sources using familiar three-part naming syntax to join your SQL database with other Fabric warehouses, lakehouses, and even other SQL databases in [cross-database queries](https://learn.microsoft.com/en-us/fabric/database/sql/query-sql-analytics-endpoint)
+- Intelligent performance features works in background
+  - [automatic index creation](https://learn.microsoft.com/en-us/azure/azure-sql/database/automatic-tuning-overview): monitor query patterns and creates indexes without manual intervention
+- support AI development with semantic search and RAG
+- database portability is supported through [SqlPackage](https://learn.microsoft.com/en-us/fabric/database/sql/sqlpackage) for .bacpac/.dacpac operations, [Fabric source control](https://learn.microsoft.com/en-us/fabric/cicd/cicd-overview) for git integration, [GraphQL APIs](https://learn.microsoft.com/en-us/fabric/database/sql/graphql-api) for modern API interfaces 
 
-
-
+# Module 3
