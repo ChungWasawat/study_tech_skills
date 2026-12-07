@@ -45,17 +45,26 @@ trade off between control and management (less control/ low cost/ low administra
 | PaaS | Azure SQL managed instance and Azure SQL database |
 | SaaS | -- |
 
-## Azure SQL Database
-it is fully managed PaaS database (enterprise-grade performance and availability-99.99% SLA) 
+## [Azure SQL Database](https://learn.microsoft.com/en-us/azure/azure-sql/database/sql-database-paas-overview)
+It is fully managed PaaS database (enterprise-grade performance and availability-99.99% SLA) 
 
-### Hyperscale Service tier
-- not a single node database -> more flexible for actual capacity use / more replicas to handle read operations
-### Serverless Compute tier
-- auto-scale based on workload demand -> idle: pay only storage, active: pay both compute and storage
-- design with retry logic to handle resume delays and avoid long-running transactions that prevent autopause
+### [Hyperscale Service tier](https://learn.microsoft.com/en-us/azure/azure-sql/database/service-tier-hyperscale)
+- not a single node database that has constrain -> more flexible for actual capacity use / more replicas to handle read operations
+### [Serverless Compute tier](https://learn.microsoft.com/en-us/azure/azure-sql/database/serverless-tier-overview)
+- demand beyond capacity: auto-scale based on that / database in idle state: pause -pay only storage not compute, resume -pay both compute and storage like normal
+- recommendation: design with connection retry logic to handle resume delays and avoid long-running transactions that prevent auto-pause
 ### Features
-- use intelligent query processing and automatic tuning analyze workload patterns to recommend or create indexes automatically
-## Migrate for Azure SQL Managed Instance
-- provides near 100% compatibility with the latest SQL server
-- virtual network provides security isolation
-- PaaS capabilities handle backups, high availability, maintenance
+- [intelligent query processing](https://learn.microsoft.com/en-us/sql/relational-databases/performance/intelligent-query-processing) and [automatic tuning](https://learn.microsoft.com/en-us/azure/azure-sql/database/automatic-tuning-overview) analyze workload patterns to recommend or create indexes automatically
+- automatic plan correction can detect and fix query regressions when proper indexing and statistics are used
+- Azure SQL database has 99.99% SLA for [high availability](https://learn.microsoft.com/en-us/azure/azure-sql/database/high-availability-sla-local-zone-redundancy), so no worries about redundancy topology
+## Migrate for [Azure SQL Managed Instance](https://learn.microsoft.com/en-us/azure/azure-sql/managed-instance/sql-managed-instance-paas-overview)
+- compatibility: the database provides near 100% compatibility with the latest SQL server Enterprise edition (recent version with automatic patching)
+- network isolation: [virtual network integration](https://learn.microsoft.com/en-us/azure/azure-sql/managed-instance/connectivity-architecture-overview) provides security isolation
+- PaaS benefits: its capabilities handle backups, high availability, maintenance
+
+### Managed Instance
+
+
+
+
+
