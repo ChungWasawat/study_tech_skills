@@ -145,7 +145,71 @@ It is fully managed PaaS database (enterprise-grade performance and availability
 - dimension table for analysis context 
 
 # Module 4
+index helps for query but not for `INSERT`, `UPDATE`, `DELETE` operations
 
+## Index types
+### rowstore index
+- good for transactional workloads to retrieve complete records and preform frequent updates
+#### [a clustered index](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/clustered-and-nonclustered-indexes-described#clustered)
+```
+-- Create clustered index on primary key (defines physical row order)
+CREATE CLUSTERED INDEX IX_Product_ProductID 
+ON Product(ProductID);
+```
+- use index to go through b tree then find the row there
+- best when need efficient range queries, stable, narrow keys or a natural sort order
+#### [a non-clustered index](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/clustered-and-nonclustered-indexes-described#nonclustered)
+```
+-- Create non-clustered index on frequently searched column
+CREATE NONCLUSTERED INDEX IX_Product_Category 
+ON Product(Category) 
+INCLUDE (ProductName, Price);
+```
+- separate b tree (for index and row id) and table (for row id and info)
+- need fast lookups for specific predicates, joins, sorting patterns that don't align with the clustered key 
+### columnstore index
+#### architecture
+- organize data into rowgroups, each containing up to 1048576 rows
+- each rowgroup is compressed independently
+- inserting data creates deltastore-temporary rowstore using b tree index, deltastore accumulates row at least 102400 then tuple-mover compresses it into columnstore
+  - but bulk loads of 102400 or more bypass the deltastore
 
+#### columnstore criteria
+| scenario | columnstore? | reason |
+| --- | --- | --- |
+| data warehouse fact table | yes | some columns are frequently used for analytics so it will be faster |
+| reporting databases | yes | read-heavy workloads with aggregate queries |
+| historical data | yes | rarely updated data that frequently analyze; high compression ratios |
+| small tables <1M | no | overhead outweighs benefits; not effective compression with the number of rows |
+| high-frequency updates/deletes | no | fragmentation from not really deleting the data, just marking as deleted |
+| single row lookups | no | it needs to go to many columns for the row (rowstore is better) |
 
+#### clustered columnstore index -CCI
+```
+-- Create clustered columnstore index (replaces clustered rowstore)
+CREATE CLUSTERED COLUMNSTORE INDEX CCI_SalesHistory
+ON SalesHistory;
+```
+- just a columnar table
+- perform poorly in row based operation
+#### non-clustered columnstore index -NCCI
+```
+-- Rebuild to improve compression
+ALTER INDEX CCI_SalesHistory ON SalesHistory REBUILD;
+```
+- all data in rowstore and specific columns in columnar table
+- good at both transactional queries and analytical queries on the same table
 
+#### note
+```
+-- Check columnstore health
+SELECT 
+    object_name(object_id) AS TableName,
+    state_desc,
+    total_rows,
+    deleted_rows,
+    size_in_bytes / 1024 / 1024 AS SizeMB
+FROM sys.dm_db_column_store_row_group_physical_stats
+WHERE object_id = OBJECT_ID('SalesHistory');
+```
+- basic health check query for columnstore
