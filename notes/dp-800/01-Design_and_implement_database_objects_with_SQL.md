@@ -114,3 +114,38 @@ It is fully managed PaaS database (enterprise-grade performance and availability
 - database portability is supported through [SqlPackage](https://learn.microsoft.com/en-us/fabric/database/sql/sqlpackage) for .bacpac/.dacpac operations, [Fabric source control](https://learn.microsoft.com/en-us/fabric/cicd/cicd-overview) for git integration, [GraphQL APIs](https://learn.microsoft.com/en-us/fabric/database/sql/graphql-api) for modern API interfaces 
 
 # Module 3
+## Design best practices
+- use appropriate data types: not too big to reduce storage and improve performance
+- consider table size early: estimate row size + table size to plan storage size and indexing
+- implement meaningful constraints: data quality at database level
+- plan for growth: think of scalability for future data volume
+- index strategically: use/ set index columns because it is used in `WHERE`, `JOIN`, `ORDER BY` clauses
+- choose columnstore for analytics: use columnstore indexs for large tables with analytical queries (aggregating function)
+- normalize when appropriate: balance normalization with query performance needs (1F-3F?)
+- monitor row and page compression: enable compression for large tables to save storage
+
+## Data types
+- numeric: `INT`, `BIGINT`, `DECIMAL`, `FLOAT`
+- string: `VARCHAR`, `CHAR` for fixed-length, `NVARCHAR`
+- date/time: `DATE`, `DATETIME2`, `DATETIMEOFFSET`
+- binary (document/ image): `VARBINARY`, `IMAGE`
+- special: `UNIQUEIDENTIFIER` (for GUIDs), `XML` for XML, `JSON` (for JSON in SQL 2025+) 
+
+### data types criteria
+| comparison | reason |
+| --- | --- |
+| `NVARCHAR` (2B) vs `VARCHAR` (1B) | `NVARCHAR` for unicode, `VARCHAR` for ascii |
+| `DECIMAL` () vs `FLOAT` () | `DECIMAL` for financial data to avoid rounding errors |
+| `UNIQUEIDENTIFIER` (16B) vs `INT` (4B) | `UNIQUEIDENTIFIER` not good for `JOIN` because it slows down the operation |
+| `DATETIME` vs `DATETIME2` | `DATETIME2` is more precision than `DATETIME` |
+
+## note
+### table type in analytics
+- fact table for measurable events
+- dimension table for analysis context 
+
+# Module 4
+
+
+
+
