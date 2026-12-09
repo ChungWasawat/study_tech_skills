@@ -332,7 +332,7 @@ CREATE TABLE dbo.AuditLog (
     EventTimestamp DATETIME2
 ) WITH (LEDGER = ON, APPEND_ONLY = ON); --here
 ```
-## graph tables
+## [graph tables](https://learn.microsoft.com/en-us/sql/relational-databases/graphs/sql-graph-architecture)
 - having at least two tables for node and edge
 - node = entity, edge = relationship
 - easier to create than traditional SQL (node-info; edge-from, to, relationship type)
