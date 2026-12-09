@@ -213,3 +213,147 @@ FROM sys.dm_db_column_store_row_group_physical_stats
 WHERE object_id = OBJECT_ID('SalesHistory');
 ```
 - basic health check query for columnstore
+
+# Module 5
+SQL server support specialized table types designed for specific scenarios and workloads beyond standard disk-based tables
+- [in-memory](https://learn.microsoft.com/en-us/sql/relational-databases/in-memory-oltp/overview-and-usage-scenarios)
+- [temporal](https://learn.microsoft.com/en-us/sql/relational-databases/tables/temporal-tables)
+- [external](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-external-table-transact-sql)
+- [LEDGER](https://learn.microsoft.com/en-us/sql/relational-databases/security/ledger/ledger-overview)
+- [GRAPH](https://learn.microsoft.com/en-us/sql/relational-databases/graphs/sql-graph-overview)
+
+## [in-memory optimized tables](https://learn.microsoft.com/en-us/sql/relational-databases/in-memory-oltp/introduction-to-memory-optimized-tables)
+- use memory for read operation instead of disk like traditional table, data is kept with lock-free, optimistic concurrency
+- SQL server still writes transaction logs to disk to ensure durability in the next 
+- size is still limited so it doesn't support `VARCHAR(MAX)`, `NVARCHAR(MAX)`, `VARBINARY(MAX)`
+
+### benefits for specific workloads
+- session state storage: web app with 1M of concurrent sessions
+- real-time analytics: financial trading systems requiring microsecond latency
+- high-frequency OLTP: order processing systems handling 10000+ transactions/ sec
+- caching layer: frequently accessed reference data (product catalogs, app? configurations)
+- staging tables: ETL processes with intensive insert/update operations
+
+```
+-- Create in-memory optimized table
+CREATE TABLE dbo.OrderCache (
+    OrderID INT PRIMARY KEY NONCLUSTERED,
+    CustomerID INT,
+    OrderDate DATETIME2,
+    Amount DECIMAL(10,2),
+    INDEX IX_CustomerID NONCLUSTERED (CustomerID)
+) WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA); --here
+```
+
+## [temporal tables](https://learn.microsoft.com/en-us/sql/relational-databases/tables/temporal-tables)
+- when there is change in a row, SQL server automatically stores previous version in a linked history table with timestamps so it takes more storage than traditional SQL
+
+### benefits
+- answer question like "what was this employee's salary on ...", "show me all products that were in stock last quarter"
+- example usage:
+  - compliance and auditing: financial records requiring complete change history
+  - troubleshooting: investigating account balances at the time disputed transactions occurred
+  - trend analysis: analysing how product prices changed over quarters
+  - data recovery: reverting accidental updates without restoring backups
+  - [slowly changing dimensions](https://learn.microsoft.com/en-us/fabric/data-factory/slowly-changing-dimension-type-two)
+- easy to implement without code to get transparent history tracking (good for data changes history log and point in time analysis -[creating temporal table system](https://learn.microsoft.com/en-us/sql/relational-databases/tables/creating-a-system-versioned-temporal-table))
+
+```
+-- Create temporal table with automatic history tracking
+CREATE TABLE Employee (
+    EmployeeID INT PRIMARY KEY,
+    EmployeeName NVARCHAR(100),
+    Department NVARCHAR(50),
+    SysStartTime DATETIME2 GENERATED ALWAYS AS ROW START,
+    SysEndTime DATETIME2 GENERATED ALWAYS AS ROW END,
+    PERIOD FOR SYSTEM_TIME (SysStartTime, SysEndTime)
+) WITH (SYSTEM_VERSIONING = ON); --here
+
+-- Query historical data
+SELECT * FROM Employee
+FOR SYSTEM_TIME AS OF '2026-01-01' 
+WHERE EmployeeID = 1;
+```
+
+## external tables
+- like staging tables for many external storages without really storing the data
+- enables [data visualisation](https://learn.microsoft.com/en-us/sql/relational-databases/polybase/polybase-guide)
+### when to use
+- data lake integration: query parquet/csv files in [Azure data lake storage](https://learn.microsoft.com/en-us/azure/storage/blobs/data-lake-storage-introduction) without importing
+- data exploration: analyze raw data before deciding what to import
+- cost optimization: avoid duplicating data from storing another one for analytics or else
+- federated queries: join external databases in one place
+- archival storage: able to access historical data stored in cheaper blob storage
+### constraints
+- no data movement or storage duplication
+- often slower than native tables due to network latency, file parsing
+- read-only (in most scenarios)
+- limited indexing and optimization
+```
+-- Create external table pointing to data lake
+CREATE EXTERNAL TABLE dbo.ExternalSalesData ( --here
+    OrderID INT,
+    CustomerID INT,
+    OrderAmount DECIMAL(10,2),
+    OrderDate DATE
+) WITH (
+    LOCATION = '/raw/sales/',
+    DATA_SOURCE = DataLakeSource,
+    FILE_FORMAT = ParquetFormat
+);
+```
+## LEDGER table
+- transaction modification needs cryptographic verification like blockchain
+- easy for auditors to verify no alteration
+- hidden columns
+- verify modification using [built-in system](https://learn.microsoft.com/en-us/sql/relational-databases/system-catalog-views/sys-database-ledger-transactions-transact-sql) and [procedure](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sys-sp-verify-database-ledger-transact-sql)
+### when to use
+- financial transactions: payment processing
+- supply chain: tracking product origin
+- legal records: contract, agreements
+- healthcare: prescription records
+- government: voting records
+### types
+- updatable: can `UPDATE` and `DELETE` while tracking all changes cryptographically (similar to temporal table about having previous version in a history table)
+- append-only: complete verification about changes but might cause more storage
+```
+-- Create ledger table
+CREATE TABLE dbo.FinancialTransaction (
+    TransactionID INT PRIMARY KEY IDENTITY,
+    AccountNumber NVARCHAR(20),
+    Amount DECIMAL(15,2),
+    TransactionType NVARCHAR(20)
+) WITH (LEDGER = ON);
+
+-- Append-only ledger provides immutability
+CREATE TABLE dbo.AuditLog (
+    LogID INT PRIMARY KEY IDENTITY,
+    EventDescription NVARCHAR(500),
+    EventTimestamp DATETIME2
+) WITH (LEDGER = ON, APPEND_ONLY = ON); --here
+```
+## graph tables
+- having at least two tables for node and edge
+- node = entity, edge = relationship
+- easier to create than traditional SQL (node-info; edge-from, to, relationship type)
+- optimal for complex relationship
+### structure
+- node tables store hidden `$node_id` to identify each node, edge tables store `$edge_id`, `$from_id`, `to_id` to maintain connections
+```
+-- Create graph tables --here
+CREATE TABLE Person AS NODE;
+CREATE TABLE Manages AS EDGE;
+CREATE TABLE Knows AS EDGE;
+
+-- Insert nodes
+INSERT INTO Person VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Charlie');
+
+-- Insert edges (relationships)
+INSERT INTO Manages VALUES (1, 2), (2, 3);
+
+-- Query relationships
+SELECT Person1.name, Person2.name 
+FROM Person AS Person1, Manages, Person AS Person2
+WHERE MATCH (Person1-(Manages)->Person2) --syntax to find relationship type
+AND Person1.id = 1;
+```
