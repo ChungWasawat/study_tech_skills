@@ -357,3 +357,13 @@ FROM Person AS Person1, Manages, Person AS Person2
 WHERE MATCH (Person1-(Manages)->Person2) --syntax to find relationship type
 AND Person1.id = 1;
 ```
+
+# Module 6
+- 
+
+## Types of Constraints
+
+
+
+
+
