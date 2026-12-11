@@ -359,11 +359,125 @@ AND Person1.id = 1;
 ```
 
 # Module 6
-- 
+- constraints enforce rules inside the database engine, so every `INSERT`, `UPDATE`, `DELETE` is checked no matter where it comes from app, script, bulk import
+- app-level validation can be bypassed and differs between apps > constraints are the last line of defense
+
+| problem | constraint |
+| --- | --- |
+| orphaned records | `FOREIGN KEY` |
+| duplicate data | `UNIQUE` |
+| invalid data | `CHECK` |
+| missing critical data | `NOT NULL` |
+| referential inconsistency | `FOREIGN KEY` |
 
 ## Types of Constraints
+### [PRIMARY KEY](https://learn.microsoft.com/en-us/sql/relational-databases/tables/primary-and-foreign-key-constraints#primary-key-constraints)
+- unique + not null for every row (entity integrity)
+- only one per table
+- engine automatically creates a unique index for it
+```
+CREATE TABLE Customer (
+    CustomerID INT PRIMARY KEY IDENTITY(1,1), --here
+    EmailAddress NVARCHAR(100) NOT NULL
+);
+```
+### [FOREIGN KEY](https://learn.microsoft.com/en-us/sql/relational-databases/tables/primary-and-foreign-key-constraints#referential-integrity)
+- referential integrity: child row must point to an existing parent row > no orphaned records
+- [cascading actions](https://learn.microsoft.com/en-us/sql/relational-databases/tables/primary-and-foreign-key-constraints#referential-integrity) when parent changes: `CASCADE`, `SET NULL`, `SET DEFAULT`
+- [FK indexing](https://learn.microsoft.com/en-us/sql/relational-databases/tables/primary-and-foreign-key-constraints#indexes-on-foreign-key-constraints): FK column is not indexed automatically > index it yourself because it is used in `JOIN`
+```
+CREATE TABLE Order (
+    OrderID INT PRIMARY KEY IDENTITY,
+    CustomerID INT NOT NULL,
+    OrderDate DATETIME2,
+    FOREIGN KEY (CustomerID) REFERENCES Customer(CustomerID) --here
+);
+```
+  
+### [UNIQUE](https://learn.microsoft.com/en-us/sql/relational-databases/tables/unique-constraints-and-check-constraints#unique-constraints)
+- no duplicates in non-PK columns (e.g. email)
+- allows `NULL`, but only ONE `NULL` per column (unique nonclustered index enforce this requirement)
+```
+CREATE TABLE Product (
+    ProductID INT PRIMARY KEY,
+    SKU NVARCHAR(50) UNIQUE, --here
+    ProductName NVARCHAR(100)
+);
+```
+  
+### [CHECK](https://learn.microsoft.com/en-us/sql/relational-databases/tables/unique-constraints-and-check-constraints#check-constraints)
+- limits values with a logical expression (`TRUE` or `FALSE`)
+- `NULL` evaluates to `UNKNOWN` > passes the CHECK as `NULL` counted as `FALSE`
+  - add `NOT NULL` if the value is required
+```
+CREATE TABLE Employee (
+    EmployeeID INT PRIMARY KEY,
+    HireDate DATE,
+    Salary DECIMAL(10,2),
+    CHECK (Salary >= 20000), --here
+    CHECK (HireDate <= GETDATE())
+);
+```
+### [DEFAULT](https://learn.microsoft.com/en-us/sql/relational-databases/tables/specify-default-values-for-columns)
+- fills a value when `INSERT` omits the column
+- always name it, otherwise the system-generated name is different in each environment (dev/test/prod) > painful for deployment scripts
+```
+CREATE TABLE Activity (
+    ActivityID INT PRIMARY KEY IDENTITY,
+    Description NVARCHAR(200),
+    CreatedDate DATETIME2 CONSTRAINT DF_Activity_CreatedDate DEFAULT GETUTCDATE(), --here
+    IsActive BIT CONSTRAINT DF_Activity_IsActive DEFAULT 1
+);
+```
 
+## [SEQUENCE](https://learn.microsoft.com/en-us/sql/relational-databases/sequence-numbers/sequence-numbers) vs IDENTITY
+- sequence = standalone object that generates numbers, **not tied to any table**
+- identity = simple auto-increment for one table only
 
+| scenario | sequence? | reason |
+| --- | --- | --- |
+| one number series shared across many tables | yes | identity belongs to one table |
+| need the number before `INSERT` | yes | `NEXT VALUE FOR` can be called alone |
+| reserve a block of numbers at once | yes | `sp_sequence_get_range` |
+| restart / cycle values | yes | `CYCLE`, `ALTER SEQUENCE ... RESTART` |
+| change spec after creation | yes | `ALTER SEQUENCE` |
+| simple auto-increment key on one table | no | identity is enough |
 
+### limitations
+- [values are not protected after insertion](https://learn.microsoft.com/en-us/sql/relational-databases/sequence-numbers/sequence-numbers#limitations) (can be updated)
+- uniqueness is not enforced > add `UNIQUE`/PK yourself
+- numbers are used even if the transaction rolls back > gaps
+- [creating sequence statement](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-sequence-transact-sql) like below code block
+```
+-- Create sequence
+CREATE SEQUENCE OrderNumber --here
+    START WITH 1000
+    INCREMENT BY 1
+    MINVALUE 1000
+    MAXVALUE 999999
+    NO CYCLE;
+
+-- use inline during INSERT
+INSERT INTO Orders (CustomerID, OrderNumber, OrderDate)
+VALUES (100, NEXT VALUE FOR OrderNumber, GETDATE());
+
+-- get value before INSERT
+DECLARE @NextOrderNum INT = NEXT VALUE FOR OrderNumber;
+
+-- reserve 100 numbers at once
+DECLARE @FirstSeq SQL_VARIANT, @LastSeq SQL_VARIANT;
+EXEC sp_sequence_get_range
+    @sequence_name = N'OrderNumber',
+    @range_size = 100,
+    @range_first_value = @FirstSeq OUTPUT,
+    @range_last_value = @LastSeq OUTPUT;
+
+-- reset
+ALTER SEQUENCE OrderNumber RESTART WITH 1000;
+```
+
+## note
+- `Order` is a reserved word > use `[Order]` or `Orders` as table name
+- can't insert an explicit value into an `IDENTITY` column unless `SET IDENTITY_INSERT ... ON`
 
 
