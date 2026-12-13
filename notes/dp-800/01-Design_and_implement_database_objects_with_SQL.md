@@ -480,4 +480,104 @@ ALTER SEQUENCE OrderNumber RESTART WITH 1000;
 - `Order` is a reserved word > use `[Order]` or `Orders` as table name
 - can't insert an explicit value into an `IDENTITY` column unless `SET IDENTITY_INSERT ... ON`
 
+# Module 7
+- relational tables work best when every row has the same columns
+- variable attributes -> many mostly-empty columns or many split tables
+- [JSON column](https://learn.microsoft.com/en-us/sql/relational-databases/json/json-data-sql-server): keep predictable fields in normal columns + store the variable part as JSON
+  - e.g. product catalog: name, price, category as columns / size+color (shirt), processor+screen (laptop), author (book) in JSON -> new product type needs no `ALTER TABLE`
+
+## when to use JSON columns
+- query and index semi-structured data with SQL, no separate NoSQL database
+
+| scenario | example |
+| --- | --- |
+| user preferences | theme, language, notification options differ per user |
+| API responses | nested data that changes when the provider updates the API |
+| audit logs | before/after states that adapt as schemas evolve |
+| multi-tenant apps | each customer needs different custom fields |
+| flexible metadata | tags, labels, properties vary by record |
+
+## create and query JSON columns
+- SQL Server 2025+: [native `JSON` type](https://learn.microsoft.com/en-us/sql/t-sql/data-types/json-data-type) (binary format) -> more efficient read, write (partial update), compression than `NVARCHAR(MAX)`
+- older versions: store JSON in `NVARCHAR(MAX)`
+### [JSON functions](https://learn.microsoft.com/en-us/sql/t-sql/functions/json-functions-transact-sql)
+- `JSON_VALUE` -> get a scalar value (string, number)
+- `JSON_QUERY` -> get an object or array
+- `JSON_MODIFY` -> update a property (works on `NVARCHAR(MAX)`)
+- `.modify()` method -> update one property without rewriting the whole document (native `JSON` type, preview)
+- index a JSON property: `JSON` column can't be an index key -> create a computed column with `JSON_VALUE` then index that column
+```
+-- Create table with native JSON type (SQL Server 2025+)
+CREATE TABLE ConfigurationData (
+    ConfigID INT PRIMARY KEY,
+    ConfigSettings JSON NOT NULL --JSON type
+);
+
+-- Insert JSON documents as string
+INSERT INTO ConfigurationData (ConfigID, ConfigSettings)
+VALUES (1, '{"theme":"dark","language":"en","notifications":true}');
+
+-- Query JSON properties
+SELECT ConfigID,
+       JSON_VALUE(ConfigSettings, '$.theme') AS Theme, -- JSON functions here
+       JSON_VALUE(ConfigSettings, '$.language') AS Language,
+       JSON_QUERY(ConfigSettings, '$') AS FullConfig
+FROM ConfigurationData;
+
+-- Update a single property (SQL Server 2025+ preview)
+UPDATE ConfigurationData
+SET ConfigSettings.modify('$.theme', 'light')
+WHERE ConfigID = 1;
+
+-- Alternative: JSON_MODIFY
+UPDATE ConfigurationData
+SET ConfigSettings = JSON_MODIFY(CAST(ConfigSettings AS NVARCHAR(MAX)), '$.notifications', CAST(0 AS BIT))
+WHERE ConfigID = 1;
+
+-- Index frequently queried JSON property via computed column
+ALTER TABLE ConfigurationData
+ADD ThemeValue AS JSON_VALUE(ConfigSettings, '$.theme'); 
+
+CREATE INDEX IX_Theme ON ConfigurationData(ThemeValue);
+```
+
+## combine relational and JSON
+| data | where to store | reason |
+| --- | --- | --- |
+| every row has same fields and types | normal columns | type validation, simpler queries, direct indexing |
+| fields vary by row | JSON column | no schema change for new attributes |
+
+- validate required JSON properties with `CHECK` + `JSON_PATH_EXISTS`
+```
+-- Product with flexible metadata (SQL Server 2025+)
+CREATE TABLE ProductMetadata (
+    ProductID INT PRIMARY KEY,
+    AdditionalAttributes JSON NOT NULL
+        CHECK (JSON_PATH_EXISTS(AdditionalAttributes, '$.weight') = 1),   --here
+    FOREIGN KEY (ProductID) REFERENCES Product(ProductID)                 --assume Product table has created
+);
+
+INSERT INTO ProductMetadata (ProductID, AdditionalAttributes)
+VALUES (1, '{"dimensions":{"length":10,"width":5,"height":8},"weight":2.5,"color":"blue"}');
+
+-- Query nested JSON properties
+SELECT ProductID,
+       JSON_VALUE(AdditionalAttributes, '$.weight') AS Weight,
+       JSON_VALUE(AdditionalAttributes, '$.dimensions.length') AS Length 
+FROM ProductMetadata;
+```
+
+## JSON design principles
+- JSON for semi-structured data only: not for data with consistent schema
+- index frequently queried paths: create computed columns for JSON properties often
+- validate required properties: use `CHECK` + `JSON_PATH_EXISTS` to ensure if the required fields exist
+- JSON complements relational design, doesn't replace it
+
+## note
+- outside the lesson: `CREATE JSON INDEX` indexes paths inside a `JSON` column directly (generally available in SQL Server 2025, Azure SQL DB/MI, Fabric SQL; not in SQL Server 2022 or earlier)
+  - syntax: `CREATE JSON INDEX ix ON t (json_col) FOR ('$.a', '$.b')`
+  - column must be `JSON` type + table needs a clustered primary key
+  - one JSON index per `JSON` column; paths can't overlap (`$.a` + `$.a.b` not allowed)
+  - offline only (`ONLINE = ON` errors), not usable in index hints, no `LIKE` / `IS NULL` support with `JSON_VALUE` yet
+  - computed column + index is still valid and the only option on SQL Server 2022 and earlier
 
