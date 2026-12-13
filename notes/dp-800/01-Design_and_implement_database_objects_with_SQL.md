@@ -583,27 +583,30 @@ FROM ProductMetadata;
 
 # Module 8
 - partitioning decisions are nearly permanent
-  - bad partition key > slower than an unpartitioned table
+  - bad partition key -> slower than an unpartitioned table
   - repartitioning multi-TB table = full rebuild + hours of downtime
-- table partitioning: split a large table into partitions but it's still ONE logical table > each partition can be maintained, archived, queried independently
+- [table partitioning](https://learn.microsoft.com/en-us/sql/relational-databases/partitions/partitioned-tables-and-indexes): split a large table into partitions but it's still ONE logical table -> each partition can be maintained, archived, queried independently
 
 ## partitioning concepts
-- partition function > how data is divided (boundary values)
-- partition scheme > maps partitions to filegroups
-- partitioning column > decides which partition each row goes to
+- partition function -> how data is divided (boundary values)
+- partition scheme -> maps partitions to filegroups
+- partitioning column -> decides which partition each row goes to
 
 ### benefits
 - performance
   - partition elimination: only read partitions that match `WHERE`
-  - parallel processing across partitions
-  - statistics per partition
-  - shallower b-tree per partition
+  - parallel processing (via CPU cores) across partitions
+  - statistics (aggregation functions) per partition
+  - shallower b-tree per partition because of less rows than the whole table
 - operations
-  - rebuild index per partition
-  - fast archive with partition switching (metadata only > seconds)
-  - maintain one partition while others stay online
+  - rebuilding index per partition is easy because other partitions can remain online while the target partition has to rebuild as writing operations can cause messy arrangement. 
+  - fast archive with partition switching (metadata only -> in seconds)
   - tiered storage (old partitions on cheaper storage)
-- example: 1.2 TB transactions table, monthly partitions > date queries 10-20x faster, index rebuild 6 hrs > 20 min per partition, archive 4-hr locks > seconds, storage cost -40%
+- example:
+  - 1.2 TB transactions table
+    - monthly partitions -> date queries 10-20x faster
+    - index rebuild 6 hrs -> 20 min per partition
+    - archive 4-hr locks -> seconds, storage cost -40%
 
 ### partitioning criteria
 | scenario | partitioning? | reason |
@@ -612,44 +615,44 @@ FROM ProductMetadata;
 | regular archival of old data | yes | switch partitions out in seconds instead of `DELETE` |
 | rebuild indexes on recent data only | yes | rebuild current partition, others stay online |
 | multi-TB table with tiered storage | yes | move old partitions to cheaper storage |
-| queries scan full table or filter on many columns | no | all partitions scanned > worse than unpartitioned |
+| queries scan full table or filter on many columns | no | all partitions scanned -> worse than unpartitioned |
 | single-row lookups / small range scans | no | overhead without benefit |
 | no column matches query patterns | no | can't choose a good key |
 
 ```
 -- Partition function (date ranges)
 -- RANGE RIGHT for datetime > same-day values stay together
-CREATE PARTITION FUNCTION PF_OrderDate (DATETIME2) --here
-    AS RANGE RIGHT FOR VALUES
+CREATE PARTITION FUNCTION PF_OrderDate (DATETIME2) -- partition function
+    AS RANGE RIGHT FOR VALUES 
     ('2024-01-01', '2024-04-01', '2024-07-01', '2024-10-01');
 
--- Partition scheme > single filegroup (recommended)
+-- create Partition scheme -> single filegroup (recommended)
 -- multiple filegroups only for tiered storage or independent backups
 CREATE PARTITION SCHEME PS_OrderDate --here
     AS PARTITION PF_OrderDate ALL TO ([PRIMARY]);
 
--- Partitioned table > partition column must be in PK
+-- Partitioned table includes partition column in PK for clustered index alignment
 CREATE TABLE Orders (
     OrderID INT NOT NULL,
     OrderDate DATETIME2 NOT NULL,
     CustomerID INT,
     Amount DECIMAL(10,2),
     CONSTRAINT PK_Orders PRIMARY KEY (OrderID, OrderDate)
-) ON PS_OrderDate(OrderDate); --here
+) ON PS_OrderDate(OrderDate); 
 ```
-- 4 boundaries -> 5 partitions (before 2024 + 4 quarters of 2024)
+- 4 boundaries -range right-> 5 partitions (before 2024:'2024-01-01', '2024-01-01':'2024-04-01', '2024-04-01':'2024-07-01', '2024-07-01':'2024-10-01', '2024-10-01':after )
 
 ## partitioning strategies
 - partition key is the most important decision
   - query patterns: 80%+ of queries filter on it
-  - even distribution: no partition holds 90% of rows
+  - even distribution: no single partition holds 90% of rows
   - maintenance alignment: date column for time-based archival
   - stability: value doesn't change after `INSERT`
 
 ### range partitioning
-- most common: time-series, sequential data (invoice number, order ID), numeric ranges (salary bands, price tiers)
+- most common values for partition: time-series, sequential data (invoice number, order ID), numeric ranges (salary bands, price tiers)
 
-| pattern | when to use |
+| pattern of partition range | when to use |
 | --- | --- |
 | daily | high volume, short retention |
 | weekly | medium volume, 6-12 months retention |
@@ -663,10 +666,6 @@ CREATE PARTITION FUNCTION PF_InvoiceNumber (INT)
     AS RANGE RIGHT FOR VALUES
     (100000, 200000, 300000, 400000);
 ```
-#### RANGE LEFT vs RANGE RIGHT
-- `RANGE LEFT` > boundary value belongs to the partition on its left (`<=`)
-- `RANGE RIGHT` > boundary value belongs to the partition on its right (`>=`) > natural for dates (`'2024-04-01'` starts Q2)
-
 ### categorical values
 - `RANGE` also works on strings (region, tenant, department) > placed by sort order
 ```
@@ -683,11 +682,16 @@ CREATE TABLE RegionalData (
     CONSTRAINT PK_RegionalData PRIMARY KEY (DataID, Region)
 ) ON PS_Region(Region);
 ```
+#### RANGE LEFT vs RANGE RIGHT
+- `RANGE LEFT` -> boundary value belongs to the partition on its left (`<`)
+- `RANGE RIGHT` -> boundary value belongs to the partition on its right (`>=`)  (natural for dates (`'2024-04-01'` starts Q2))
 
 ## index partitioning
-- aligned index > same partition scheme as the table (default for nonclustered indexes)
+- aligned index
+  - same partition scheme as the table (default for nonclustered indexes to inherit table's partition scheme)
   - fast partition switching, simpler maintenance, better elimination
-- nonaligned index > different partitioning or none
+- nonaligned index
+  - different partitioning or none from primary key
   - can't use partition switching
   - not supported on tables with >1000 partitions
 - use aligned when: archive via switching, rebuild partitions independently, queries filter on partition key
@@ -695,7 +699,7 @@ CREATE TABLE RegionalData (
 -- Partitioned (aligned) non-clustered index
 CREATE NONCLUSTERED INDEX IX_Orders_Customer
     ON Orders(CustomerID)
-    ON PS_OrderDate(OrderDate); --here
+    ON PS_OrderDate(OrderDate);
 
 -- Partitioned columnstore index
 CREATE NONCLUSTERED COLUMNSTORE INDEX IX_SalesData_CS
@@ -703,9 +707,14 @@ CREATE NONCLUSTERED COLUMNSTORE INDEX IX_SalesData_CS
     ON PS_SalesDate(SaleDate);
 ```
 
-## manage partitions
-- `$PARTITION` function > which partition a value goes to
-- `ALTER PARTITION FUNCTION` > `SPLIT RANGE` (add boundary), `MERGE RANGE` (remove boundary)
+## manage partition operations
+- common operations:
+  - querying partition metadata
+  - adding new partitions as data grows
+  - removing old partitions during archival
+- functions for the operations
+  - [`$PARTITION` function](https://learn.microsoft.com/en-us/sql/t-sql/functions/partition-transact-sql) -> which partition a value goes to
+  - [`ALTER PARTITION FUNCTION`](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-partition-function-transact-sql) -> `SPLIT RANGE` (add boundary), `MERGE RANGE` (remove boundary)
 ```
 -- View partition information
 SELECT
@@ -725,24 +734,16 @@ ALTER PARTITION FUNCTION PF_OrderDate()
 ALTER PARTITION FUNCTION PF_OrderDate()
     MERGE RANGE ('2024-01-01'); --here
 ```
-- archive pattern: `ALTER TABLE ... SWITCH PARTITION` old data out to an archive table > then `MERGE RANGE` the empty partition
+- archive pattern: `ALTER TABLE ... SWITCH PARTITION` old data out to an archive table -> then `MERGE RANGE` the empty partition
 - plan ahead: in a scheme with several filegroups, run `ALTER PARTITION SCHEME ... NEXT USED` before `SPLIT`
 
 ## best practices
-- align indexes with table partitions (same scheme)
+- align indexes with table partitions (same scheme for tables and indexes)
 - monitor data distribution + check partition elimination in execution plans
-- automate: add partitions before the last boundary is reached, archive old ones
+- automate partition management: add partitions before the last boundary is reached, archive old ones
 - avoid over-partitioning: millions of rows per partition, not thousands
 - include partition key in PK for clustered index alignment
 
-## note
-- lesson's `MERGE RANGE ('2023-12-31')` fails because it isn't an existing boundary > must use an existing one like `'2024-01-01'`
-- `MERGE RANGE` doesn't archive anything by itself > only removes a boundary; data stays in the table unless you `SWITCH` it out first
-  - the lesson's text ("merge partitions to archive old data") is misleading
-  - merging populated partitions > up to 4x more log + severe locking > merge empty partitions
-  - 2 non-empty partitions with a columnstore index can't be merged > drop/disable the columnstore index first
-- `RowCount` alias needs brackets (`[RowCount]`) because `ROWCOUNT` is a reserved word
-- `SalesData` and `PS_SalesDate` in the columnstore example are not created in the lesson
 
 # Exercise
 [exercise](https://learn.microsoft.com/en-us/training/modules/design-implement-database-objects/9-exercise-create-database-objects)
