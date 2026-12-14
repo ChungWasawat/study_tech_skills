@@ -220,8 +220,9 @@ CREATE PROCEDURE dbo.sp_GetCustomerOrders
 # Module 4
 ## [scalar functions](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-function-transact-sql)
 - 0+ parameters -> returns ONE value of a declared data type (`RETURNS`)
-- unlike stored procedures, can be used inside expressions: `SELECT`, `WHERE`, anywhere a column or variable fits
+- unlike stored procedures, can be used inside expressions: `SELECT`, `WHERE`, anywhere a column or variable fits like other [T-SQL expression](https://learn.microsoft.com/en-us/sql/t-sql/language-reference)
 - reuse + consistency across apps
+- using [`CREATE FUNCTION`](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-function-transact-sql) statement
 ```
 -- syntax pattern
 CREATE FUNCTION schema_name.function_name
@@ -229,7 +230,7 @@ CREATE FUNCTION schema_name.function_name
     @parameter1 datatype,
     @parameter2 datatype
 )
-RETURNS return_datatype --here
+RETURNS return_datatype
 AS
 BEGIN
     -- logic
@@ -242,7 +243,7 @@ CREATE FUNCTION dbo.CalculateSalesTax
     @Amount DECIMAL(10,2),
     @TaxRate DECIMAL(5,4)
 )
-RETURNS DECIMAL(10,2)
+RETURNS DECIMAL(10,2) -- return one value
 AS
 BEGIN
     DECLARE @TaxAmount DECIMAL(10,2)
@@ -272,7 +273,7 @@ SELECT EmployeeName, HireDate,
 FROM Employees
 WHERE dbo.GetEmployeeTenure(HireDate) >= 5
 ```
-- non-deterministic (uses `GETDATE()`) -> can't be used in indexed views or indexes on computed columns
+- non-deterministic (uses `GETDATE()`) -> can't be used in indexed views (materialized views) or indexes on computed columns
   - make it deterministic: pass the current date as a parameter
 
 ## best practices
@@ -295,7 +296,7 @@ BEGIN
                                SUBSTRING(@PhoneNumber, 4, 3) + '-' +
                                SUBSTRING(@PhoneNumber, 7, 4)
     ELSE
-        SET @FormattedNumber = @PhoneNumber
+        SET @FormattedNumber = @PhoneNumber --handles other format
 
     RETURN @FormattedNumber
 END
@@ -329,7 +330,7 @@ DROP FUNCTION IF EXISTS dbo.CalculateSalesTax --here
 
 | type | structure | performance |
 | --- | --- | --- |
-| inline TVF | single `SELECT`, table structure inferred | optimizer treats it like a parameterized view -> usually better plans |
+| inline TVF | use return(single `SELECT`), table structure inferred | optimizer treats it like a parameterized view -> usually better plans |
 | multi-statement TVF | `BEGIN...END`, return table declared explicitly | many statements/complex logic possible but optimizer sees a "black box" -> worse estimates |
 
 ## inline TVF
@@ -338,9 +339,9 @@ CREATE FUNCTION dbo.GetCustomerOrders
 (
     @CustomerID INT
 )
-RETURNS TABLE --here
+RETURNS TABLE -- tell this is TVF
 AS
-RETURN
+RETURN -- inline one
 (
     SELECT OrderID, OrderDate, TotalAmount, Status
     FROM Sales.Orders
@@ -362,7 +363,7 @@ CREATE FUNCTION dbo.GetProductSalesSummary
     @StartDate DATE,
     @EndDate DATE
 )
-RETURNS @SalesSummary TABLE --here
+RETURNS @SalesSummary TABLE -- TVF
 (
     ProductID INT,
     ProductName NVARCHAR(100),
@@ -371,7 +372,7 @@ RETURNS @SalesSummary TABLE --here
     AveragePrice DECIMAL(18,2)
 )
 AS
-BEGIN
+BEGIN --multi-statement
     INSERT INTO @SalesSummary
     SELECT
         p.ProductID,
@@ -391,8 +392,9 @@ END;
 
 ## TVF in queries
 - join TVF results with other tables
-- [`CROSS APPLY`](https://learn.microsoft.com/en-us/sql/t-sql/queries/from-transact-sql#using-apply) -> calls the function once per outer row -> pass a column value as the parameter
+- [`CROSS APPLY`](https://learn.microsoft.com/en-us/sql/t-sql/queries/from-transact-sql#using-apply) -> calls the function once per outer row -> pass a column value as the parameter (python lambda apply)
   - `OUTER APPLY` -> same but keeps outer rows with no result (like `LEFT JOIN`)
+- `INNER JOIN` is for inline TVF that don't need row-by-row evaluation
 ```
 SELECT c.CustomerName, o.OrderID, o.TotalAmount
 FROM Customers c
@@ -408,7 +410,7 @@ WHERE o.Status = 'Completed';
 | category | fires on |
 | --- | --- |
 | DML trigger | `INSERT`, `UPDATE`, `DELETE` on table data |
-| DDL trigger | schema changes: `CREATE`, `ALTER`, `DROP` |
+| [DDL trigger](https://learn.microsoft.com/en-us/sql/relational-databases/triggers/ddl-triggers) | schema changes: `CREATE`, `ALTER`, `DROP` |
 
 ## DML triggers
 | type | when it runs | use for |
@@ -416,7 +418,7 @@ WHERE o.Status = 'Completed';
 | `AFTER` | after the statement completes (tables only) | validate changes, update related tables, log changes |
 | `INSTEAD OF` | replaces the statement | modify views that can't be updated directly, complex logic |
 
-- `inserted` / `deleted` pseudo-tables hold copies of affected rows
+- `inserted` / `deleted` pseudo-tables hold copies of affected 
 
 | operation | `inserted` | `deleted` |
 | --- | --- | --- |
@@ -462,7 +464,7 @@ ON Products.Catalog
 AFTER UPDATE
 AS
 BEGIN
-    IF UPDATE(Price) --here
+    IF UPDATE(Price) -- check if Price is updated to not waste compute time
     BEGIN
         INSERT INTO Audit.PriceHistory (ProductID, OldPrice, NewPrice, ChangeDate)
         SELECT d.ProductID, d.Price, i.Price, GETDATE()
@@ -582,14 +584,13 @@ END;
 ## note
 - lesson's `INNER JOIN dbo.GetCustomerOrders(c.CustomerID) o ON 1=1` doesn't run -> a normal `JOIN` can't pass an outer column into a function, use `CROSS APPLY`/`OUTER APPLY` (so I left it out)
 - lesson's `CROSS APPLY dbo.GetProductSalesSummary('2024-01-01', '2024-12-31')` runs but is just a cross join -> every customer paired with every product, meaningless (also left out)
-- trigger examples: lesson wrote `UPDATE Inventory.Products ... FROM Inventory.Products p` -> I changed to `UPDATE p` (update the alias), the safe pattern when the table has an alias
+- trigger examples: lesson wrote `UPDATE Inventory.Products ... FROM Inventory.Products p` -> I changed to `UPDATE p` (update the alias) -> clearer; the lesson's form also works when the table appears only once in `FROM`, but if it appears more than once, exactly one reference must have no alias
 - `AFTER` triggers only work on tables; on views only `INSTEAD OF`
 - `RAISERROR` in `CATCH` replaces the original error number with 50000 -> `THROW;` (no arguments) re-raises the original error
 - `DATEDIFF(YEAR, ...)` counts year boundaries, not complete years -> 2020-12-31 to 2021-01-01 = 1
 - `CASE` in `Sales.OrderSummary`: `NULL` TotalAmount falls into `ELSE` -> labelled 'Large'
 - recursion: `RECURSIVE_TRIGGERS` (database) covers direct recursion; trigger A -> B -> A is controlled by the `nested triggers` server option
 - execution plan caching "no" for views is misleading: a view has no plan of its own, its definition is compiled into the plan of the query that uses it
-
 # Exercise
 [exercise](https://learn.microsoft.com/en-us/training/modules/implement-programmability-objects/8-exercise-implement-programmability-objects)
 
