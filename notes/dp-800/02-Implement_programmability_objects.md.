@@ -1,6 +1,6 @@
 # Module 1
 ## intro
-- SQL Server programmability objects -> encapsulate logic, reuse code, enforce business rules inside the database
+- [SQL Server](https://learn.microsoft.com/en-us/sql/sql-server/sql-server-technical-documentation) programmability objects -> encapsulate logic, reuse code, enforce business rules inside the database
   - [views](https://learn.microsoft.com/en-us/sql/relational-databases/views/views)
   - [stored procedures](https://learn.microsoft.com/en-us/sql/relational-databases/stored-procedures/stored-procedures-database-engine)
   - [user-defined functions](https://learn.microsoft.com/en-us/sql/relational-databases/user-defined-functions/user-defined-functions)
@@ -14,11 +14,10 @@
 
 ## what I'll learn
 - [ ] views: virtual tables that simplify data access and act as a security boundary
-- [ ] stored procedures: precompiled T-SQL blocks for complex operations and data modifications
+- [ ] stored procedures: precompiled T-SQL blocks for complex operations and data modifications (Run several commands together)
 - [ ] scalar functions: reusable calculation that returns ONE value
-- [ ] table-valued functions: return a result set usable in queries
+- [ ] table-valued functions: return a result set(table) usable in queries
 - [ ] triggers: automatic response to data changes or database events
-- [ ] choose the right object for a requirement
 
 # Module 2
 ## [views](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-view-transact-sql)
@@ -27,7 +26,7 @@
 - security layer: users get access to the view's columns without access to base tables
 
 ```
-CREATE VIEW Sales.CustomerOrders --here
+CREATE VIEW Sales.CustomerOrders
 AS
 SELECT
     c.CustomerID,
@@ -63,6 +62,7 @@ FROM Sales.Orders;
 - balance simplicity, performance, security
 - name columns explicitly, no `SELECT *` -> view stays consistent when base tables change
 - `WITH CHECK OPTION` -> `INSERT`/`UPDATE` through the view must still match the view's `WHERE`
+  - not in `WHERE` scope -> reject the command
 - one view = one purpose -> separate views for separate use cases, not one big complex view
 ```
 -- explicit columns + filter
@@ -87,25 +87,25 @@ WITH CHECK OPTION; --here -> inserting TotalAmount = 500 through this view is re
 | complex query used by many apps/users | yes | logic centralized, optimize/change in one place |
 | restrict column or row access | yes | combine with permissions |
 | present data in another format (reporting) | yes | simplified version with calculated fields |
-| performance-critical query, same result every time | indexed view | stores result set physically (materialized) |
+| performance-critical query, same result every time | indexed view (materialized views) | stores result set physically |
 | calculation that needs parameters | no -> function | views can't take parameters |
 | data modification logic | no -> stored procedure | procedures handle changes + transactions |
 
 # Module 3
 ## [stored procedures](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-procedure-transact-sql)
-- compiled collection of T-SQL statements stored and run as one unit
+- compiled collection of T-SQL/SQL statements stored and run as one unit
 - execution plan cached after first run -> faster next executions
 - reusable server-side code -> less network traffic, data access logic in one place
 - control how apps touch data: validate input + log changes before modifying, instead of direct table access
 
 ## basic stored procedure
 - `CREATE PROCEDURE` with schema-qualified name, body inside `BEGIN`/`END`
-- `SET NOCOUNT ON` -> no "rows affected" message -> less network traffic
+- `SET NOCOUNT ON` -> no "rows affected" message (just alert) -> less network traffic
 ```
 CREATE PROCEDURE dbo.GetCustomerOrders --here
 AS
 BEGIN
-    SET NOCOUNT ON; --here
+    SET NOCOUNT ON;
 
     SELECT OrderID, CustomerID, OrderDate, TotalAmount
     FROM dbo.Orders
@@ -120,7 +120,7 @@ END
 -- optional input parameters
 CREATE PROCEDURE dbo.GetCustomerOrdersByDate
     @CustomerID int,
-    @StartDate datetime = NULL, --here default -> optional
+    @StartDate datetime = NULL, -- default -> optional
     @EndDate datetime = NULL
 AS
 BEGIN
@@ -146,7 +146,7 @@ BEGIN
     FROM dbo.OrderDetails
     WHERE OrderID = @OrderID;
 
-    RETURN 0;
+    RETURN 0; -- error signal
 END
 
 -- call it (not in the lesson)
@@ -169,17 +169,18 @@ BEGIN
     SET NOCOUNT ON;
 
     BEGIN TRY --here
-        BEGIN TRANSACTION;
+        BEGIN TRANSACTION; --tran +1
 
+        -- Validate customer exists
         IF NOT EXISTS (SELECT 1 FROM dbo.Customers WHERE CustomerID = @CustomerID)
         BEGIN
             RAISERROR('Customer does not exist.', 16, 1);
         END
-
+        -- Insert order if pass
         INSERT INTO dbo.Orders (CustomerID, OrderDate, TotalAmount)
         VALUES (@CustomerID, @OrderDate, @TotalAmount);
 
-        COMMIT TRANSACTION;
+        COMMIT TRANSACTION; --tran -1
         RETURN 0;
     END TRY
     BEGIN CATCH --here
@@ -191,14 +192,14 @@ BEGIN
         DECLARE @ErrorState int = ERROR_STATE();
 
         RAISERROR(@ErrorMessage, @ErrorSeverity, @ErrorState);
-        RETURN -1;
+        RETURN -1; --error signal
     END CATCH
 END
 ```
 
 ## best practices
 - schema-qualified names: `dbo.Orders` not `Orders` -> clear, unambiguous name resolution
-- validate parameters first (fail fast)
+- validate parameters first (fail fast) so no need to compute another command
 - no `SELECT *` -> list columns
 - meaningful names with a verb: `GetActiveCustomersByRegion`, `UpdateCustomerAddress`, `DeleteExpiredOrders`
 - no `sp_` prefix -> reserved for system procedures, SQL Server searches `master` first -> overhead
