@@ -23,7 +23,7 @@
 - temporary named result set that exists only during ONE statement -> no cleanup needed
 - defined with `WITH`, then used by the next `SELECT`, `INSERT`, `UPDATE`, `DELETE`
 ```
-WITH CTE_Name (Column1, Column2) --here
+WITH CTE_Name (Column1, Column2)
 AS
 (
     SELECT Column1, Column2
@@ -38,7 +38,7 @@ SELECT * FROM CTE_Name;
 | readability | complex query split into named logical sections |
 | self-referencing | recursive CTE -> hierarchy traversal |
 | multiple references | same CTE used many times without rewriting it |
-| modular design | build many CTEs step by step |
+| modular design | build complex queries by creating many CTEs step by step |
 
 ## nonrecursive CTE
 - query doesn't reference itself -> simplify joins, multi-step calculations
@@ -87,9 +87,9 @@ WHERE rc.RevenueRank <= 5;
 ```
 WITH EmployeeHierarchy AS
 (
-    -- anchor: top-level managers
+    -- anchor: top-level managers (no manager above this)
     SELECT EmployeeID, FirstName, LastName, ManagerID,
-           0 AS Level,
+           0 AS Level,  --base/ anchor
            CAST(FirstName + ' ' + LastName AS NVARCHAR(500)) AS HierarchyPath
     FROM HumanResources.Employee
     WHERE ManagerID IS NULL
@@ -114,6 +114,7 @@ ORDER BY HierarchyPath;
 -- every date of the current month
 WITH DateSequence AS
 (
+    -- get the first of current month
     SELECT CAST(DATEADD(MONTH, DATEDIFF(MONTH, 0, GETDATE()), 0) AS DATE) AS DateValue
     UNION ALL
     SELECT DATEADD(DAY, 1, DateValue)
@@ -122,12 +123,12 @@ WITH DateSequence AS
 )
 SELECT DateValue, DATENAME(WEEKDAY, DateValue) AS DayName
 FROM DateSequence
-OPTION (MAXRECURSION 31); --here
+OPTION (MAXRECURSION 31); --allow up to 31 iterations (max days in month)
 
 -- orders per day in 2024, 0 for days without orders
 WITH Numbers AS
 (
-    SELECT 1 AS n
+    SELECT 1 AS n --base
     UNION ALL
     SELECT n + 1 FROM Numbers WHERE n < 366 -- fixed: lesson used 1000 -> fails with MAXRECURSION 366
 ),
@@ -137,7 +138,7 @@ DateRange AS
     FROM Numbers
     WHERE DATEADD(DAY, n - 1, '2024-01-01') <= '2024-12-31'
 )
-SELECT dr.OrderDate, COUNT(soh.SalesOrderID) AS OrderCount
+SELECT dr.OrderDate, COALESCE(COUNT(soh.SalesOrderID)) AS OrderCount
 FROM DateRange AS dr
 LEFT JOIN SalesLT.SalesOrderHeader AS soh ON CAST(soh.OrderDate AS DATE) = dr.OrderDate
 GROUP BY dr.OrderDate
@@ -159,7 +160,7 @@ WITH DiscontinuedProducts AS
 )
 UPDATE SalesLT.Product
 SET DiscontinuedDate = GETDATE()
-WHERE ProductID IN (SELECT ProductID FROM DiscontinuedProducts); --here
+WHERE ProductID IN (SELECT ProductID FROM DiscontinuedProducts); 
 ```
 
 # Module 3
