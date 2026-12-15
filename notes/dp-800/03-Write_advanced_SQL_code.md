@@ -305,7 +305,7 @@ ORDER BY ListPrice;
 DECLARE @json NVARCHAR(MAX) = N'{"customer":{"id":12345,"name":"Contoso Ltd"},
                                  "items":[{"product":"Widget","qty":5},{"product":"Gadget","qty":3}]}';
 SELECT JSON_VALUE(@json, '$.customer.name') AS CustomerName, -- Contoso Ltd
-       JSON_QUERY(@json, '$.items') AS ItemsArray,            -- [{...},{...}]
+       JSON_QUERY(@json, '$.items') AS ItemsArray,            -- [{"product":"Widget","qty":5}, ..]
        JSON_VALUE(@json, '$.items[0].product') AS FirstProduct; --here Widget
 ```
 
@@ -318,7 +318,14 @@ SELECT JSON_VALUE(@json, '$.customer.name') AS CustomerName, -- Contoso Ltd
 DECLARE @json NVARCHAR(MAX) = N'[{"id":1,"name":"Widget","price":29.99},
                                  {"id":2,"name":"Gadget","price":49.99}]';
 SELECT * FROM OPENJSON(@json); -- key / value / type
+```
+| key | value | type |
+|---:|:---|---:|
+| 0 | `{"id": 1, "name": "Widget", "price": 29.99}` | 5 |
+| 1 | `{"id": 2, "name": "Gadget", "price": 49.99}` | 5 |
+| 2 | `{"id": 3, "name": "Gizmo", "price": 19.99}` | 5 |
 
+```
 SELECT ProductID, ProductName, Price
 FROM OPENJSON(@json)
 WITH (                                   --here explicit schema
@@ -326,7 +333,15 @@ WITH (                                   --here explicit schema
     ProductName NVARCHAR(100) '$.name',
     Price DECIMAL(10,2) '$.price'
 );
+```
 
+| ProductID | ProductName | Price |
+|---:|:---|---:|
+| 1 | Widget | 29.99 |
+| 2 | Gadget | 49.99 |
+| 3 | Gizmo | 19.99 |
+
+```
 -- JSON column in a table
 SELECT o.OrderID, items.ProductName, items.Quantity
 FROM Orders AS o
@@ -334,17 +349,30 @@ CROSS APPLY OPENJSON(o.OrderDetails)     --here
 WITH (ProductName NVARCHAR(100) '$.product', Quantity INT '$.qty') AS items;
 ```
 
+
 ### construct JSON
-- `JSON_OBJECT` (key: value pairs) + `JSON_ARRAY` (values) -> SQL Server 2022+, can be nested
+- `JSON_OBJECT` (key: value pairs) + `JSON_ARRAY` (list of values) -> SQL Server 2022+, can be nested
 - `JSON_ARRAYAGG` -> aggregate grouped rows into one JSON array (with `GROUP BY`) -> API-style output
-  - older versions: `FOR JSON PATH`
+  - older versions: use FOR JSON PATH`
+ 
+#### OBJECT
 ```
-SELECT JSON_OBJECT('id': ProductID, 'name': Name, 'price': ListPrice) AS ProductJson --here
+SELECT JSON_OBJECT('id': ProductID, 'name': Name, 'price': ListPrice) AS ProductJson 
 FROM SalesLT.Product WHERE ProductID = 680;
--- {"id":680,"name":"HL Road Frame - Black, 58","price":1431.50}
-
+```
+result
+- `{"id":680,"name":"HL Road Frame - Black, 58","price":1431.50} -- return as JSON`
+#### ARRAY
+```
 SELECT JSON_ARRAY('SQL Server', 'Azure SQL Database', 'SQL Database in Fabric') AS Platforms;
-
+```
+result
+```
+Platforms
+-------------------------------------------------------["SQL Server","Azure SQL Database","SQL Database in Fabric"]
+```
+#### nested object
+```
 -- nested object
 SELECT JSON_OBJECT(
     'orderId': soh.SalesOrderID,
@@ -354,7 +382,15 @@ SELECT JSON_OBJECT(
 FROM SalesLT.SalesOrderHeader AS soh
 INNER JOIN SalesLT.Customer AS c ON soh.CustomerID = c.CustomerID
 WHERE soh.SalesOrderID = 71774;
-
+```
+result
+```
+OrderJson
+--------------------------------------------------------------------------------
+{"orderId":71774,"orderDate":"2008-06-01","customer":{"id":29825,"name":"Contoso"},"totals":{"subtotal":880.35,"tax":70.43,"total":972.79}}
+```
+#### ARRAYAGG
+```
 -- array of objects per category
 SELECT pc.Name AS Category,
        JSON_ARRAYAGG(JSON_OBJECT('id': p.ProductID, 'name': p.Name, 'price': p.ListPrice)) AS Products --here
@@ -362,6 +398,14 @@ FROM SalesLT.ProductCategory AS pc
 INNER JOIN SalesLT.Product AS p ON pc.ProductCategoryID = p.ProductCategoryID
 GROUP BY pc.ProductCategoryID, pc.Name;
 ```
+result
+```
+CustomerID   CompanyName           OrderIds
+----------   -------------------   ------------------
+29825        Contoso Retail        [71774,71776,71780]
+29847        Adventure Works       [71782,71784]
+```
+
 
 ### validate and check
 | function / mode | result |
@@ -371,19 +415,57 @@ GROUP BY pc.ProductCategoryID, pc.Name;
 | `ISJSON(x)` | 1 valid, 0 invalid, `NULL` for `NULL` |
 | `JSON_PATH_EXISTS(json, path)` | 1 path exists, 0 not |
 | `JSON_CONTAINS(json, value, path)` | 1 value found at path, 0 not |
+
+#### JSON_VALUE
 ```
 SELECT JSON_VALUE(@json, 'lax $.description');    -- NULL
 SELECT JSON_VALUE(@json, 'strict $.description'); --here error
+```
+result
+```
+LaxResult
+---------
+NULL
 
+-- Strict mode raises: Property cannot be found on the specified JSON path.
+```
+#### ISJSON
+```
+SELECT 
+    ISJSON('{"name": "test"}') AS ValidJson,      -- Returns 1
+    ISJSON('not valid json') AS InvalidJson,       -- Returns 0
+    ISJSON(NULL) AS NullJson;                      -- Returns NULL
+```
+result
+| ValidJson | InvalidJson | NullJson |
+|---:|---:|:---|
+| 1 | 0 | NULL |
+#### JSON_PATH_EXIST
+```
+DECLARE @json NVARCHAR(MAX) = N'{"customer": {"name": "Contoso", "tier": "Gold"}}';
+SELECT 
+    JSON_PATH_EXISTS(@json, '$.customer.name') AS HasName,
+    JSON_PATH_EXISTS(@json, '$.customer.email') AS HasEmail;
+```
+result
+| HasName | HasEmail |
+|---:|---:|
+| 1 | 0 |
+#### JSON_CONTAINS
+```
 DECLARE @tags NVARCHAR(MAX) = N'{"tags":["sql","database","azure"]}';
 SELECT JSON_CONTAINS(@tags, '"sql"', '$.tags') AS HasSqlTag; -- 1
 ```
+result
+| HasSqlTag | HasPythonTag |
+|---:|---:|
+| 1 | 0 |
 
 ### optimize with computed columns
-- parsing JSON for every row is expensive -> computed column extracts the property
+- reason: parsing JSON for every row is expensive -> computed column extracts the property
   - virtual (default) or `PERSISTED` (stored physically)
 - index the computed column -> index seek instead of scan
-- index properties used in `WHERE`, `JOIN`, `ORDER BY`
+- computed column make json properties used in `WHERE`, `JOIN`, `ORDER BY`
 ```
 ALTER TABLE Products
 ADD ProductCategory AS JSON_VALUE(ProductData, '$.category') PERSISTED,
@@ -392,6 +474,12 @@ ADD ProductCategory AS JSON_VALUE(ProductData, '$.category') PERSISTED,
 CREATE INDEX IX_Products_Category ON Products(ProductCategory);
 CREATE INDEX IX_Products_Price ON Products(ProductPrice);
 ```
+result
+| ProductID | ProductName | ProductCategory |
+|---:|:---|:---|
+| 101 | Wireless Mouse | Electronics |
+| 102 | USB Keyboard | Electronics |
+| 103 | HD Monitor | Electronics |
 
 ### [FOR JSON](https://learn.microsoft.com/en-us/sql/relational-databases/json/format-query-results-as-json-with-for-json-sql-server)
 - relational query result -> JSON (`FOR JSON PATH` or `FOR JSON AUTO`)
@@ -409,6 +497,8 @@ WHERE p.ProductID = 680
 FOR JSON PATH;
 -- [{"product":{"id":680,"name":"HL Road Frame - Black, 58"}}]
 ```
+result
+`[{"product":{"id":680,"name":"HL Road Frame - Black, 58","category":"Road Frames"}}]`
 
 # Module 5
 ## [regular expressions](https://learn.microsoft.com/en-us/sql/relational-databases/regular-expressions/overview)
