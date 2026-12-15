@@ -601,13 +601,14 @@ FROM REGEXP_MATCHES(@text, '\d+\.?\d*');
 - real data is messy (typos, abbreviations) -> find similar but not identical records -> data quality, duplicate detection, flexible search
 - edit distance (Levenshtein) = minimum insert/delete/substitute to turn one string into another -> lower = more similar
 - similarity score -> higher = more similar
-- expensive -> prefilter the candidate set first
+- expensive so prefilter the candidate set using other criteria first
 
 | function | range | best for |
 | --- | --- | --- |
 | `EDIT_DISTANCE(a, b)` | 0 = identical, higher = more different | threshold on number of edits |
 | `EDIT_DISTANCE_SIMILARITY(a, b)` | 0-100, 100 = identical | strings of different lengths, longer text (addresses, descriptions) |
 | `JARO_WINKLER_DISTANCE(a, b)` | 0-1, 1 = identical (>0.9 strong) | short strings like names, rewards matching prefix |
+
 
 ```
 SELECT EDIT_DISTANCE('color', 'colour'),                -- 1
@@ -620,7 +621,7 @@ DECLARE @searchName NVARCHAR(100) = 'Jon Smith';
 SELECT CustomerID, FirstName + ' ' + LastName AS FullName,
        EDIT_DISTANCE(@searchName, FirstName + ' ' + LastName) AS EditDistance
 FROM SalesLT.Customer
-WHERE EDIT_DISTANCE(@searchName, FirstName + ' ' + LastName) <= 3 --here
+WHERE EDIT_DISTANCE(@searchName, FirstName + ' ' + LastName) <= 3 
 ORDER BY EditDistance;
 
 -- possible duplicate products (self-join, p1 < p2 avoids pairs twice)
@@ -632,13 +633,13 @@ WHERE EDIT_DISTANCE(p1.Name, p2.Name) <= 5;
 -- at least 70% similar
 SELECT ProductID, Name, EDIT_DISTANCE_SIMILARITY('Mountain Bike Frame', Name) AS SimilarityScore
 FROM SalesLT.Product
-WHERE EDIT_DISTANCE_SIMILARITY('Mountain Bike Frame', Name) >= 70; --here
+WHERE EDIT_DISTANCE_SIMILARITY('Mountain Bike Frame', Name) >= 70; 
 
 -- name matching
 SELECT CustomerID, FirstName, LastName
 FROM SalesLT.Customer
 WHERE JARO_WINKLER_DISTANCE('John', FirstName) > 0.85
-  AND JARO_WINKLER_DISTANCE('Smythe', LastName) > 0.85; --here
+  AND JARO_WINKLER_DISTANCE('Smythe', LastName) > 0.85; 
 ```
 - threshold depends on length: 5-10 chars -> 1-2 edits, longer -> 3-5
 
@@ -652,7 +653,7 @@ WHERE EDIT_DISTANCE_SIMILARITY('John Smith', FullName) > 70;
 
 -- better: prefilter first
 SELECT * FROM LargeCustomerTable
-WHERE FullName LIKE 'J%' --here
+WHERE FullName LIKE 'J%' --filter first
   AND EDIT_DISTANCE_SIMILARITY('John Smith', FullName) > 70;
 ```
 
