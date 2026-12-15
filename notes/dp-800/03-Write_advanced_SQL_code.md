@@ -678,7 +678,7 @@ WHERE MATCH(Person1-(Friendship)->Person2); --here
 ## node and edge tables
 | table | created with | hidden columns |
 | --- | --- | --- |
-| node | `CREATE TABLE ... AS NODE` | `$node_id` |
+| node | `CREATE TABLE ... AS NODE` | `$node_id` (added automatically)  |
 | edge | `CREATE TABLE ... AS EDGE` | `$edge_id`, `$from_id`, `$to_id` |
 - edge can store relationship properties (date, weight, type)
 - insert edge -> look up `$node_id` with subqueries (not business keys)
@@ -687,12 +687,12 @@ CREATE TABLE dbo.Person (
     PersonID INT PRIMARY KEY,
     Name NVARCHAR(100) NOT NULL,
     Department NVARCHAR(50)
-) AS NODE; --here
+) AS NODE; 
 
 CREATE TABLE dbo.Knows (
     ConnectionDate DATE,
     ConnectionStrength INT -- 1-10
-) AS EDGE; --here
+) AS EDGE; 
 
 INSERT INTO dbo.Person (PersonID, Name, Department)
 VALUES (1, 'Alice Johnson', 'Engineering'), (2, 'Bob Smith', 'Marketing'), (3, 'Carol Davis', 'Engineering');
@@ -701,12 +701,12 @@ SELECT $node_id, PersonID, Name FROM dbo.Person;
 
 -- edge: Alice knows Carol
 INSERT INTO dbo.Knows ($from_id, $to_id, ConnectionDate, ConnectionStrength)
-SELECT (SELECT $node_id FROM dbo.Person WHERE Name = 'Alice Johnson'), --here
+SELECT (SELECT $node_id FROM dbo.Person WHERE Name = 'Alice Johnson'), 
        (SELECT $node_id FROM dbo.Person WHERE Name = 'Carol Davis'),
        '2022-06-01', 8;
 ```
 
-## MATCH
+## [MATCH](https://learn.microsoft.com/en-us/sql/t-sql/queries/match-sql-graph)
 - `(Node1)-(Edge)->(Node2)` -> edge from Node1 to Node2
 - `(Node1)<-(Edge)-(Node2)` -> edge from Node2 to Node1
 - chain patterns for multi-hop (friends of friends) -> each edge alias only once per `MATCH`
@@ -714,13 +714,14 @@ SELECT (SELECT $node_id FROM dbo.Person WHERE Name = 'Alice Johnson'), --here
 -- who reports to whom
 SELECT Employee.Name AS Employee, Manager.Name AS Manager, r.StartDate
 FROM dbo.Person AS Employee, dbo.ReportsTo AS r, dbo.Person AS Manager
-WHERE MATCH(Employee-(r)->Manager); --here
+WHERE MATCH(Employee-(r)->Manager); 
 
--- friends of friends (2 hops) -> separate aliases k1, k2
+-- multi hop relationship
+-- friends of friends (2 hops) -> separate aliases k1, k2 (can't use the same k twice)
 SELECT DISTINCT Person1.Name AS Person, Person3.Name AS FriendOfFriend
 FROM dbo.Person AS Person1, dbo.Knows AS k1, dbo.Person AS Person2,
      dbo.Knows AS k2, dbo.Person AS Person3
-WHERE MATCH(Person1-(k1)->Person2-(k2)->Person3) --here
+WHERE MATCH(Person1-(k1)->Person2-(k2)->Person3) 
   AND Person1.Name = 'Alice Johnson'
   AND Person3.Name <> Person1.Name;
 ```
@@ -734,9 +735,9 @@ SELECT StartPerson.Name,
        LAST_VALUE(ReachablePerson.Name) WITHIN GROUP (GRAPH PATH) AS ReachablePerson,
        COUNT(ReachablePerson.Name) WITHIN GROUP (GRAPH PATH) AS Distance
 FROM dbo.Person AS StartPerson,
-     dbo.Knows FOR PATH AS k,              --here
+     dbo.Knows FOR PATH AS k,              
      dbo.Person FOR PATH AS ReachablePerson
-WHERE MATCH(SHORTEST_PATH(StartPerson(-(k)->ReachablePerson){1,3}))
+WHERE MATCH(SHORTEST_PATH(StartPerson(-(k)->ReachablePerson){1,3})) --find from 1 hop to 3 hop result
   AND StartPerson.Name = 'Alice Johnson';
 ```
 
@@ -750,6 +751,7 @@ WHERE MATCH(SHORTEST_PATH(StartPerson(-(k)->ReachablePerson){1,3}))
 | simple fixed-depth relationships | no | normal joins are enough |
 | mostly filtering/aggregating attributes | no | tabular model fits |
 | team knows normal SQL better | no | easier maintenance |
+| performance is critical and FK is enough | no | normal SQL gives better performance |
 
 ## troubleshooting
 | problem | cause | fix |
