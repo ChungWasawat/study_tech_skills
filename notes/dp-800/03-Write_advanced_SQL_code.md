@@ -177,7 +177,7 @@ function_name(arguments) OVER (
 ```
 -- running total per customer
 SELECT CustomerID, SalesOrderID, OrderDate, TotalDue,
-       SUM(TotalDue) OVER (PARTITION BY CustomerID ORDER BY OrderDate) AS RunningTotal --here
+       SUM(TotalDue) OVER (PARTITION BY CustomerID ORDER BY OrderDate) AS RunningTotal
 FROM SalesLT.SalesOrderHeader
 ORDER BY CustomerID, OrderDate;
 ```
@@ -190,13 +190,13 @@ ORDER BY CustomerID, OrderDate;
 | `ROW_NUMBER()` | always unique, no ties | 1, 2, 3, 4 |
 | `RANK()` | same rank, then skips numbers | 1, 1, 1, 4 |
 | `DENSE_RANK()` | same rank, no gaps | 1, 1, 1, 2 |
-| `NTILE(n)` | splits rows into n roughly equal groups | quartiles with `NTILE(4)` |
+| `NTILE(n)` | splits rows into n roughly equal groups | `NTILE(4)` puts the lowest 25% of rows (by sort order) in group 1 and the highest 25% in group 4. |
 - `ROW_NUMBER()` -> exactly one row per rank (top N per group)
 - `RANK()`/`DENSE_RANK()` -> keep tie information in reports
 ```
 -- rank restarts per category -> filter = 1 for most expensive per category
 SELECT pc.Name AS Category, p.Name AS Product, p.ListPrice,
-       ROW_NUMBER() OVER (PARTITION BY p.ProductCategoryID ORDER BY p.ListPrice DESC) AS CategoryPriceRank --here
+       ROW_NUMBER() OVER (PARTITION BY p.ProductCategoryID ORDER BY p.ListPrice DESC) AS CategoryPriceRank 
 FROM SalesLT.Product AS p
 INNER JOIN SalesLT.ProductCategory AS pc ON p.ProductCategoryID = pc.ProductCategoryID
 WHERE p.ListPrice > 0;
@@ -215,23 +215,29 @@ FROM SalesLT.SalesOrderHeader;
 ## window frames: ROWS vs RANGE
 - `ROWS` -> counts physical rows
 - `RANGE` -> rows with the same `ORDER BY` value are treated together (peers)
-- boundaries: `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING`, `UNBOUNDED FOLLOWING`
+- boundaries:
+  - `UNBOUNDED PRECEDING`: From the partition start
+  - `n PRECEDING`: `n` rows before current row
+  - `CURRENT ROW`: The current row
+  - `n FOLLOWING`: `n` rows after current row
+  - `UNBOUNDED FOLLOWING`: To the partition end
 ```
 -- moving average of last 3 orders
 SELECT SalesOrderID, OrderDate, TotalDue,
        AVG(TotalDue) OVER (
-           ORDER BY OrderDate, SalesOrderID
-           ROWS BETWEEN 2 PRECEDING AND CURRENT ROW --here
+           ORDER BY SalesOrderID
+           ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
        ) AS MovingAvg3Orders
-FROM SalesLT.SalesOrderHeader;
+FROM SalesLT.SalesOrderHeader
+ORDER BY OrderDate;
 ```
 
 ## analytical functions
 - read values from other rows without self-joins -> time series, trends
 | function | returns |
 | --- | --- |
-| `LAG(col, n, default)` | value n rows before (default n = 1) |
-| `LEAD(col, n, default)` | value n rows after |
+| `LAG(col, n, default value (no found cell))` | value n rows before (default n = 1) |
+| `LEAD(col, n, default value)` | value n rows after |
 | `FIRST_VALUE(col)` | first row of the frame |
 | `LAST_VALUE(col)` | last row of the frame -> needs explicit frame |
 | `PERCENT_RANK()` | 0-1, share of rows with lower value |
@@ -241,7 +247,16 @@ SELECT SalesOrderID, OrderDate, TotalDue,
        LAG(TotalDue, 1, 0)  OVER (ORDER BY OrderDate, SalesOrderID) AS PreviousOrderTotal, --here
        LEAD(TotalDue, 1, 0) OVER (ORDER BY OrderDate, SalesOrderID) AS NextOrderTotal
 FROM SalesLT.SalesOrderHeader;
+```
 
+| SalesOrderID | OrderDate | TotalDue | PreviousOrderTotal | NextOrderTotal | ChangeFromPrevious |
+|---:|:---|---:|---:|---:|---:|
+| 71774 | 2008-06-01 | 972.785 | 0 | 87.083 | 972.785 |
+| 71776 | 2008-06-01 | 87.083 | 972.785 | 42452.65 | -885.702 |
+| 71780 | 2008-06-01 | 42452.65 | 87.083 | 43962.79 | 42365.567 |
+| 71782 | 2008-06-01 | 43962.79 | 42452.65 | 0 | 1510.14 |
+
+```
 SELECT ProductID, Name, ListPrice, ProductCategoryID,
        FIRST_VALUE(Name) OVER (PARTITION BY ProductCategoryID ORDER BY ListPrice DESC) AS MostExpensiveInCategory,
        LAST_VALUE(Name) OVER (
@@ -251,6 +266,32 @@ SELECT ProductID, Name, ListPrice, ProductCategoryID,
 FROM SalesLT.Product
 WHERE ListPrice > 0;
 ```
+
+| ProductID | Name | ListPrice | ProductCategoryID | MostExpensiveInCategory | LeastExpensiveInCategory |
+|---:|:---|---:|---:|:---|:---|
+| 749 | Road-150 Red, 62 | 3578.27 | 5 | Road-150 Red, 62 | LL Road Frame - Red, 58 |
+| 750 | Road-150 Red, 44 | 3578.27 | 5 | Road-150 Red, 62 | LL Road Frame - Red, 58 |
+| 722 | LL Road Frame - Red, 58 | 337.22 | 5 | Road-150 Red, 62 | LL Road Frame - Red, 58 |
+| 771 | Mountain-100 Silver, 38 | 3399.99 | 6 | Mountain-100 Silver, 38 | Mountain-500 Black, 52 |
+
+```sql
+SELECT 
+    Name,
+    ListPrice,
+    PERCENT_RANK() OVER (ORDER BY ListPrice) AS PercentRank,
+    CUME_DIST() OVER (ORDER BY ListPrice) AS CumulativeDistribution
+FROM SalesLT.Product
+WHERE ListPrice > 0
+ORDER BY ListPrice;
+```
+
+| Name | ListPrice | PercentRank | CumulativeDistribution |
+|:---|---:|---:|---:|
+| Patch Kit/8 Patches | 2.29 | 0.0 | 0.0081 |
+| Road Tire Tube | 3.99 | 0.0081 | 0.0162 |
+| Touring Tire Tube | 4.99 | 0.0162 | 0.0243 |
+| Road-150 Red, 62 | 3578.27 | 0.9919 | 1.0 |
+
 
 # Module 4
 ## [JSON functions](https://learn.microsoft.com/en-us/sql/relational-databases/json/json-data-sql-server)
