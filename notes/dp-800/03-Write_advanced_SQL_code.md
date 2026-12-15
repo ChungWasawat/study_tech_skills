@@ -502,7 +502,7 @@ result
 
 # Module 5
 ## [regular expressions](https://learn.microsoft.com/en-us/sql/relational-databases/regular-expressions/overview)
-- `LIKE` only has `%` and `_` -> regex for real pattern matching, validation, text transformation
+- `LIKE` only has `%` (any char) and `_` (single char) -> regex for real pattern matching, validation, text transformation
 - SQL Server 2025 + SQL database in Fabric (older versions: CLR or app code)
 - regex syntax = ECMAScript (same as JavaScript)
 
@@ -533,7 +533,7 @@ result
 -- REGEXP_LIKE
 SELECT CustomerID, EmailAddress
 FROM SalesLT.Customer
-WHERE REGEXP_LIKE(EmailAddress, '@(contoso|adventure-works|fabrikam)\.com$') = 1; --here
+WHERE REGEXP_LIKE(EmailAddress, '@(contoso|adventure-works|fabrikam)\.com$') = 1; 
 
 SELECT Name FROM SalesLT.Product
 WHERE REGEXP_LIKE(Name, 'frame', 'i') = 1; -- case-insensitive
@@ -541,36 +541,59 @@ WHERE REGEXP_LIKE(Name, 'frame', 'i') = 1; -- case-insensitive
 -- REGEXP_REPLACE with capture groups $1 $2 $3
 SELECT REGEXP_REPLACE(
            REGEXP_REPLACE(Phone, '[^\d]', ''),          -- remove non-digits
-           '^(\d{3})(\d{3})(\d{4})$', '($1) $2-$3'       --here
+           '^(\d{3})(\d{3})(\d{4})$', '($1) $2-$3'      
        ) AS StandardizedPhone
 FROM SalesLT.Customer;
 
-SELECT REGEXP_REPLACE('Smith, John', '^(\w+),\s*(\w+)$', '$2 $1');            -- John Smith
-SELECT REGEXP_REPLACE('4532-1234-5678-9012', '\d(?=[\d-]{4,})', '*');         -- ****-****-****-9012
+-- Swap first and last name
+DECLARE @name NVARCHAR(100) = 'Smith, John';
+SELECT REGEXP_REPLACE(@name, '^(\w+),\s*(\w+)$', '$2 $1') AS SwappedName;
+-- Returns: John Smith
+
+-- Mask credit card numbers (show last 4 digits only)
+DECLARE @card NVARCHAR(20) = '4532-1234-5678-9012';
+SELECT REGEXP_REPLACE(@card, '\d(?=[\d-]{4,})', '*') AS MaskedCard;
+-- Returns: ****-****-****-9012
+
 SELECT REGEXP_REPLACE(Description, '\s+', ' ') FROM Products;                 -- many spaces -> one
 SELECT REGEXP_REPLACE(HtmlContent, '<[^>]+>', '') FROM WebPages;              -- strip HTML tags
 
 -- REGEXP_SUBSTR(source, pattern, start_position, occurrence, flags, capture_group)
-SELECT REGEXP_SUBSTR(EmailAddress, '@(.+)$', 1, 1, '', 1) AS Domain --here capture group 1
+SELECT REGEXP_SUBSTR(EmailAddress, '@(.+)$', 1, 1, '', 1) AS Domain -- capture domain mail address
 FROM SalesLT.Customer;
 
--- REGEXP_INSTR(source, pattern, start, occurrence, return_option, flags)
-SELECT REGEXP_INSTR(ProductNumber, '\d') AS FirstDigitPosition FROM SalesLT.Product;
+-- REGEXP_INSTR(source (need), pattern  (need), start, occurrence, return_option, flags)
+-- Find position of email domain
+SELECT 
+    EmailAddress,
+    REGEXP_INSTR(EmailAddress, '@') AS AtPosition,
+    REGEXP_INSTR(EmailAddress, '\.[a-z]+$', 1, 1, 0, 'i') AS TldPosition
+FROM SalesLT.Customer
+WHERE EmailAddress IS NOT NULL;
 
 -- REGEXP_COUNT
 SELECT Name, REGEXP_COUNT(Name, '\w+') AS WordCount FROM SalesLT.Product;
 
 -- REGEXP_SPLIT_TO_TABLE
+-- Split on multiple delimiters (comma, semicolon, or pipe)
+DECLARE @data NVARCHAR(200) = 'apple,banana;cherry|date';
 SELECT value AS Fruit
-FROM REGEXP_SPLIT_TO_TABLE('apple,banana;cherry|date', '[,;|]'); --here many delimiters
+FROM REGEXP_SPLIT_TO_TABLE(@data, '[,;|]');
 
-SELECT p.ProductID, t.value AS Tag
+-- Assuming Products table has a Tags column with comma-separated values
+SELECT 
+    p.ProductID,
+    p.Name,
+    t.value AS Tag
 FROM Products AS p
 CROSS APPLY REGEXP_SPLIT_TO_TABLE(p.Tags, ',\s*') AS t;
 
 -- REGEXP_MATCHES
+-- Find all numbers in a string
+DECLARE @text NVARCHAR(200) = 'Order 12345 contains 3 items totaling $99.99';
 SELECT match_value, match_id
-FROM REGEXP_MATCHES('Order 12345 contains 3 items totaling $99.99', '\d+\.?\d*'); -- 12345, 3, 99.99
+FROM REGEXP_MATCHES(@text, '\d+\.?\d*');
+-- Returns: 12345, 3, 99.99
 ```
 
 # Module 6
