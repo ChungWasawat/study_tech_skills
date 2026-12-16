@@ -790,12 +790,12 @@ WHERE p1.ListPrice > (
 -- customers with at least one order
 SELECT CustomerID, FirstName, LastName
 FROM SalesLT.Customer AS c
-WHERE EXISTS (SELECT 1 FROM SalesLT.SalesOrderHeader AS soh WHERE soh.CustomerID = c.CustomerID); --here
+WHERE EXISTS (SELECT 1 FROM SalesLT.SalesOrderHeader AS soh WHERE soh.CustomerID = c.CustomerID); 
 
 -- customers who never ordered
 SELECT CustomerID, FirstName, LastName
 FROM SalesLT.Customer AS c
-WHERE NOT EXISTS (SELECT 1 FROM SalesLT.SalesOrderHeader AS soh WHERE soh.CustomerID = c.CustomerID);
+WHERE NOT EXISTS (SELECT 1 FROM SalesLT.SalesOrderHeader AS soh WHERE soh.CustomerID = c.CustomerID); -expect boolean more than int
 
 -- categories where ALL products > $100
 SELECT pc.ProductCategoryID, pc.Name
@@ -809,12 +809,13 @@ WHERE NOT EXISTS (SELECT 1 FROM SalesLT.Product AS p
 - must return ONE value -> wrap with `MAX()`/`MIN()`/`SUM()` if it could return many
 ```
 SELECT c.CustomerID, c.FirstName,
-       (SELECT COUNT(*) FROM SalesLT.SalesOrderHeader AS soh WHERE soh.CustomerID = c.CustomerID) AS OrderCount, --here
+       (SELECT COUNT(*) FROM SalesLT.SalesOrderHeader AS soh WHERE soh.CustomerID = c.CustomerID) AS OrderCount, 
        (SELECT MAX(soh.OrderDate) FROM SalesLT.SalesOrderHeader AS soh WHERE soh.CustomerID = c.CustomerID) AS LastOrderDate
 FROM SalesLT.Customer AS c;
 ```
 
 ## top N per group
+- is a choice when window functions aren't available or logic is too complex for window functions
 ```
 -- A: TOP 3 inside IN
 SELECT pc.Name AS Category, p.Name AS Product, p.ListPrice
@@ -824,7 +825,7 @@ WHERE p.ProductID IN (
     SELECT TOP 3 p2.ProductID
     FROM SalesLT.Product AS p2
     WHERE p2.ProductCategoryID = p.ProductCategoryID
-    ORDER BY p2.ListPrice DESC                 --here
+    ORDER BY p2.ListPrice DESC                 
 );
 
 -- B: count rows priced higher -> fewer than 3 = top 3 (keeps ties at 3rd place)
@@ -838,12 +839,31 @@ WHERE (SELECT COUNT(*) FROM SalesLT.Product AS p2
 ## compare consecutive rows
 - previous row by `TOP 1 ... ORDER BY` -> but `LAG()`/`LEAD()` usually faster + more readable
 ```
-SELECT soh.SalesOrderID, soh.OrderDate, soh.TotalDue,
-       (SELECT TOP 1 soh2.TotalDue
+SELECT 
+    soh.SalesOrderID,
+    soh.OrderDate,
+    soh.TotalDue,
+    (
+        SELECT TOP 1 soh2.TotalDue
         FROM SalesLT.SalesOrderHeader AS soh2
-        WHERE soh2.CustomerID = soh.CustomerID AND soh2.OrderDate < soh.OrderDate
-        ORDER BY soh2.OrderDate DESC) AS PreviousOrderTotal --here
-FROM SalesLT.SalesOrderHeader AS soh;
+        WHERE soh2.CustomerID = soh.CustomerID
+          AND soh2.OrderDate < soh.OrderDate
+        ORDER BY soh2.OrderDate DESC
+    ) AS PreviousOrderTotal
+FROM SalesLT.SalesOrderHeader AS soh
+ORDER BY soh.CustomerID, soh.OrderDate;
+
+-- LAG()
+SELECT
+    soh.SalesOrderID,
+    soh.OrderDate,
+    soh.TotalDue,
+    LAG(soh.TotalDue) OVER (
+        PARTITION BY soh.CustomerID
+        ORDER BY soh.OrderDate, soh.SalesOrderID
+    ) AS PreviousOrderTotal
+FROM SalesLT.SalesOrderHeader AS soh
+ORDER BY soh.CustomerID, soh.OrderDate, soh.SalesOrderID;
 ```
 
 ## choose approach
@@ -851,14 +871,19 @@ FROM SalesLT.SalesOrderHeader AS soh;
 | --- | --- |
 | correlated subquery | compare row to a value calculated from its own attributes, `EXISTS`/`NOT EXISTS`, one related value with complex logic |
 | join | columns from many tables, simple relationships |
-| window function | running totals, rankings, previous/next row -> more efficient |
+| window function | running totals, rankings, previous(LAG)/next(LEAD) row -> more efficient |
 | CTE | reuse a calculated result, split logic into named steps |
 
-## performance
-- runs per outer row -> can be millions of executions
-- index correlation columns (`ProductCategoryID`) -> composite index with filtered/aggregated columns (`ProductCategoryID, ListPrice`)
-- consider joins or window functions (`ROW_NUMBER()` often beats correlated `MAX()`)
-- check execution plans, `SET STATISTICS IO ON`, test with realistic data volume
+## Performance considerations
+
+Correlated subqueries run once for every outer row, so on large tables a poorly designed one can run thousands or millions of times.
+
+How to optimize:
+* **Index the correlation columns:** index the columns that link the subquery to the outer query (e.g., `ProductCategoryID`) so each lookup is a seek, not a full table scan.
+* **Use composite indexes:** if the subquery also filters or aggregates on other columns, index them together, e.g., `(ProductCategoryID, ListPrice)`.
+* **Consider alternatives:** joins or window functions are often faster. For max per group, `ROW_NUMBER()` usually beats a correlated `MAX()`.
+* **Check execution plans:** use `SET STATISTICS IO ON` and the actual execution plan to see whether the optimizer turns the subquery into a join or runs it row by row.
+* **Test with realistic data:** a query that's fast on a small test set can be slow on production-sized tables, so benchmark before you deploy.
 
 # Module 9
 ## [error handling with TRY...CATCH](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/try-catch-transact-sql)
