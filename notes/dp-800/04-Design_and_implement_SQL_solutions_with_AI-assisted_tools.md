@@ -151,7 +151,7 @@
 ## Model Context Protocol (MCP)
 - open standard -> AI assistant connects to external data sources and tools
 - not only editor code -> queries real schema, sample data, metadata in real time
-- flow: GitHub Copilot -> MCP server -> SQL database
+- flow: GitHub Copilot <-> MCP Client <-> MCP server -> SQL database
 
 | role | what |
 | --- | --- |
@@ -168,32 +168,43 @@
 ## MCP servers for SQL
 | server | connects to |
 | --- | --- |
-| [SQL MCP Server](https://learn.microsoft.com/en-us/sql/mcp/) | SQL Server + Azure SQL, open source, built on Data API builder, exposes metadata securely |
-| [Fabric MCP Server (data agents)](https://learn.microsoft.com/en-us/fabric/data-science/data-agent-mcp-server) | lakehouses, warehouses, SQL databases in Fabric |
-| Azure MCP Server | broader Azure resources incl. databases |
+| [SQL MCP Server](https://learn.microsoft.com/en-us/sql/mcp/) | connecting to SQL Server + Azure SQL, open source, built on Data API builder, exposes metadata securely |
+| [Fabric MCP Server (data agents)](https://learn.microsoft.com/en-us/fabric/data-science/data-agent-mcp-server) | enabling AI assistants to query lakehouses, warehouses, SQL databases in Fabric |
+| Azure MCP Server | providinf broader Azure resources incl. databases |
 
+to configure SQL MCP server in VS Code
+1. create `.vscode` folder
+2. create a file `mcp.json` in the folder
+3. add this server configuration
 ```
 // .vscode/mcp.json
 {
   "servers": {
     "sql-server": {
-      "type": "http",                           //here
+      "type": "http",                          
       "url": "https://your-mcp-endpoint/mcp"
     }
   }
 }
 ```
-- VS Code detects the file -> prompts to start server -> authenticate
+4. VS Code detects the file -> prompts to start server -> authenticate
 
-## MCP in Fabric Copilot
-- Fabric Copilot already sees workspace resources
-- data agent as MCP server for external tools: create data agent -> publish -> Settings -> **Model Context Protocol** tab -> copy **MCP server URL** -> use in VS Code
-- same agent works in Fabric portal and outside
+## Configure MCP in Fabric Copilot
+
+Fabric Copilot can already use your workspace resources. To use a data agent in external tools, publish it as an MCP server:
+
+1. Create and configure a data agent in Fabric
+2. Publish it
+3. Open the agent's **Settings**, then the **Model Context Protocol** tab
+4. Copy the MCP server URL
+5. Add the URL to your MCP client (VS Code or another tool)
+
+You can then use the same agent in Fabric and in your external tools.
 
 ## best practices
-- start with defaults, then adjust
+- start with defaults, then adjust based on experience, not all scenario needs advanced configuration
 - match model to task
-- limit MCP scope: schema only -> no data read permission
+- limit MCP scope: schema only -> no all data read permission (least privilege)
 - test after changing model/MCP settings
 - MCP connects directly to databases -> check network policy + authentication
 
