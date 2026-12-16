@@ -336,7 +336,7 @@ END;
   1. install + configure SQL MCP Server for the database
   2. enable MCP endpoint in its config
   3. note endpoint URL (usually ends with `/mcp`)
-  4. VS Code -> **MCP: Add Server**
+  4. [VS Code](https://learn.microsoft.com/en-us/azure/data-api-builder/mcp/quickstart-visual-studio-code) -> **MCP: Add Server**
 - direct: MSSQL extension -> right-click database -> **Chat with this database** -> no separate MCP server needed
 
 ## connect to Azure SQL MCP endpoints
@@ -349,7 +349,7 @@ END;
       "type": "http",
       "url": "https://your-api-endpoint.azurewebsites.net/mcp",
       "headers": {
-        "Authorization": "Bearer ${input:azure_token}"   //here token from input, not hardcoded
+        "Authorization": "Bearer ${input:azure_token}"   //token from input, not hardcoded
       }
     }
   },
@@ -358,7 +358,7 @@ END;
       "id": "azure_token",
       "type": "promptString",
       "description": "Azure access token",
-      "password": true                                   //here hidden input
+      "password": true                                   //hidden input
     }
   ]
 }
@@ -367,10 +367,12 @@ END;
 ## connect to Fabric lakehouse MCP endpoints
 - Fabric MCP = **data agents** -> query lakehouses, warehouses, semantic models
   1. create data agent in workspace
-  2. give access to lakehouse/warehouse
-  3. publish
+  2. give the agent access to lakehouse/warehouse
+  3. publish it
   4. Settings -> **Model Context Protocol** tab
   5. copy **MCP server URL** + tool description
+ 
+Configuring VS Code to connect:
 ```
 // .vscode/mcp.json
 {
@@ -384,6 +386,7 @@ END;
 ```
 - VS Code -> Add Server -> sign in with Microsoft account -> server appears in tools
 - alternative: [Microsoft Fabric MCP Server extension](https://marketplace.visualstudio.com/items?itemName=ms-fabric.vscode-fabric-mcp-server)
+  - this simplifies configuration and provides better integration with Fabric workspaces (connected via VS code extension)
 
 ## authentication options
 | method | best for |
@@ -394,29 +397,29 @@ END;
 - never put credentials in config files that get committed
 
 ## test MCP connections
-- Agent mode -> tools icon -> servers show green -> ask "What tables are available?" -> compare with real schema
+- Agent mode -> tools icon -> servers show green status -> ask "What tables are available?" -> compare with real schema
 
 | issue | likely cause | fix |
 | --- | --- | --- |
 | server not listed | JSON syntax error | validate `mcp.json` |
 | authentication failed | expired credentials | re-authenticate / refresh token |
-| connection timeout | network/firewall | check firewall rules |
+| connection timeout | network/firewall blocking | check firewall rules and network access |
 | empty schema results | not enough permissions | check user's database permissions |
 
 ## best practices
 - least privilege -> dedicated account, usually read-only schema access
 - separate endpoints for dev/test/prod -> no AI on production during routine development
-- monitor with logging
-- share MCP config via version control
+- monitor with logging for MCP server usage
+- share MCP config via version control to control consistency
 - learn on a dev/test database first
 
 ## note
-- `$(password)` in Module 3 is a sqlcmd variable (text replaced before running), not a real parameter -> keeps the secret out of the file, but `CREATE LOGIN` can't take parameters
-- prompt files in VS Code are run with `/name` in chat (or the prompt picker), not `#` as the lesson says; VS Code input variables use `${input:name}` syntax, `{{...}}` is just a placeholder
-- MCP host = the app (GitHub Copilot, Claude Desktop), not the model itself
-- `Ctrl+Alt+I` is Windows/Linux; macOS shortcut differs
-- Fabric Copilot F2+: Microsoft opened Copilot to all paid F SKUs in 2025 (earlier it was F64+), so older material may say F64
-- instruction files only guide Copilot, they don't enforce rules -> still review generated code
+- `$(password)` is a sqlcmd variable (text swapped in before the batch is sent), not a real parameter -> keeps the secret out of the file only if passed via `-v` or an env var (not `:setvar`); `CREATE LOGIN ... PASSWORD` needs a literal, so a `@variable` won't work without dynamic SQL
+- prompt files in VS Code run with `/name` in chat (or the prompt picker); the lesson's `#` is the Visual Studio syntax. VS Code input variables are `${input:name}`; the lesson's `{{...}}` is just a placeholder
+- MCP host = the app the user works in (VS Code with Copilot, SSMS, Claude Desktop), not the model
+- `Ctrl+Alt+I` (Copilot Chat) is Windows/Linux; macOS is `Ctrl+Cmd+I`
+- Fabric Copilot works on F2+ since 2025 (was F64+), so older material may say F64; Fabric Copilot *capacity* (shared billing) still needs F64
+- instruction files guide Copilot but don't enforce rules -> still review generated code
 
 # Exercise
 [exercise](https://learn.microsoft.com/en-us/training/modules/design-implement-sql-solutions-ai-assisted-tools/8-exercise-design-implement-sql-solutions-ai-assisted-tools)
