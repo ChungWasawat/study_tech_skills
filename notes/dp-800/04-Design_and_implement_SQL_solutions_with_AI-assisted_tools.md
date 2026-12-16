@@ -230,27 +230,32 @@ You can then use the same agent in Fabric and in your external tools.
 # Project Guidelines for Copilot
 
 ## Database Development Standards
+
 This project uses SQL Server 2022 with the following conventions:
 
 ### Naming Conventions
 - Tables: PascalCase, singular (Customer, OrderDetail)
+- Columns: PascalCase (FirstName, OrderDate)
 - Stored procedures: usp_ActionEntity (usp_GetCustomerOrders)
 - Views: vw_EntityName (vw_ActiveCustomers)
 - Indexes: IX_TableName_ColumnName
 
 ### T-SQL Style
-- Explicit column lists (avoid SELECT *)
+- Use explicit column lists in SELECT statements (avoid SELECT *)
 - Always include schema prefix (dbo.TableName)
-- ANSI JOIN syntax
-- TRY...CATCH for data modification
+- Use ANSI JOIN syntax, not comma-separated tables
+- Include error handling in all stored procedures
+- Use TRY...CATCH blocks for data modification operations
 
 ### Security Requirements
 - Never generate GRANT statements to public
 - Use parameterized queries, never concatenate user input
+- Avoid dynamic SQL when possible
 
 ### Performance Guidelines
-- SET NOCOUNT ON in stored procedures
-- EXISTS instead of COUNT for existence checks
+- Suggest appropriate indexes when creating tables
+- Prefer SET NOCOUNT ON in stored procedures
+- Use EXISTS instead of COUNT for existence checks
 ```
 
 ## configure instruction settings
@@ -272,6 +277,7 @@ Generate a stored procedure with the following specifications:
 Follow these requirements:
 - Include TRY...CATCH error handling
 - Add SET NOCOUNT ON at the beginning
+- Include appropriate comments
 - Follow our naming conventions (usp_ prefix)
 - Use explicit transactions for data modifications
 ```
@@ -290,6 +296,39 @@ Follow these requirements:
 | prioritize | most important rules first |
 | test iteratively | try prompts, adjust wording |
 | keep current | update when standards change |
+
+Example of a specific, example-driven instruction:
+```
+## Error handling pattern
+
+Always use this error handling pattern in stored procedures:
+
+```sql
+CREATE PROCEDURE dbo.usp_ExampleProcedure
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        -- Procedure logic here
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+
+        -- Log error details
+        DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+        DECLARE @ErrorSeverity INT = ERROR_SEVERITY();
+        DECLARE @ErrorState INT = ERROR_STATE();
+
+        RAISERROR(@ErrorMessage, @ErrorSeverity, @ErrorState);
+    END CATCH;
+END;
+```
 
 # Module 7
 ## connect to SQL Server MCP endpoints
