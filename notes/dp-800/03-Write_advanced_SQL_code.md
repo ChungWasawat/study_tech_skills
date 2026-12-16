@@ -888,14 +888,14 @@ How to optimize:
 # Module 9
 ## [error handling with TRY...CATCH](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/try-catch-transact-sql)
 - unhandled errors -> unclear messages, half-finished transactions, inconsistent data
-- benefits: data integrity, easier debugging (line, procedure, message), meaningful user messages, error log table, graceful degradation
+- benefits: data integrity, easier debugging (line, procedure, message), meaningful user messages for user exp, error log table, graceful degradation (continue working rather than crashing)
 - error in `TRY` -> jumps to `CATCH`
 - can't catch: compile errors (syntax, missing objects), severity 20+ that closes the connection
 ```
 BEGIN TRY
     SELECT 1/0; -- Msg 8134 divide by zero
 END TRY
-BEGIN CATCH --here
+BEGIN CATCH 
     PRINT 'An error occurred';
 END CATCH;
 ```
@@ -910,13 +910,36 @@ END CATCH;
 | `ERROR_LINE()` | line number |
 | `ERROR_PROCEDURE()` | procedure/trigger name (`NULL` for ad hoc query) |
 - log first, then re-raise
+- after `THROW` or `RAISERROR`, the error functions return to `NULL` if called again
 ```
+BEGIN TRY
+    -- Attempt an operation that might fail
+    INSERT INTO SalesLT.Customer (CustomerID, FirstName, LastName)
+    VALUES (1, 'Test', 'Customer');  -- Duplicate key causes error
+END TRY
 BEGIN CATCH
-    INSERT INTO ErrorLog (ErrorTime, ErrorNumber, ErrorSeverity, ErrorState, ErrorProcedure, ErrorLine, ErrorMessage)
-    VALUES (GETDATE(), ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(),
-            ISNULL(ERROR_PROCEDURE(), 'Ad hoc query'), ERROR_LINE(), ERROR_MESSAGE()); --here
+    -- Log error details to a table using the ERROR_* functions
+    INSERT INTO ErrorLog (
+        ErrorTime,
+        ErrorNumber,
+        ErrorSeverity,
+        ErrorState,
+        ErrorProcedure,
+        ErrorLine,
+        ErrorMessage
+    )
+    VALUES (
+        GETDATE(),
+        ERROR_NUMBER(),       -- The error number (e.g., 2627 for duplicate key)
+        ERROR_SEVERITY(),     -- Severity level (0-25)
+        ERROR_STATE(),        -- Error state for debugging
+        ISNULL(ERROR_PROCEDURE(), 'Ad hoc query'),  -- NULL if not in a procedure
+        ERROR_LINE(),         -- Line number where error occurred
+        ERROR_MESSAGE()       -- Full error message text
+    );
 
-    THROW; -- re-raise to the caller
+    -- Re-raise the error to the calling application
+    THROW;
 END CATCH;
 ```
 
@@ -927,26 +950,26 @@ END CATCH;
   - rollback without transaction -> another error
 ```
 BEGIN TRY
-    BEGIN TRANSACTION;
+    BEGIN TRANSACTION; -- @@TRANCOUNT += 1, set @@TRANCOUNT = 0 if doesn't exist 
     UPDATE SalesLT.Product SET ListPrice = ListPrice * 1.05 WHERE ProductCategoryID = 5;
     UPDATE SalesLT.SalesOrderHeader SET Freight = Freight * 1.05 WHERE CustomerID = 12345;
-    COMMIT TRANSACTION;
+    COMMIT TRANSACTION; -- @@TRANCOUNT -=1
 END TRY
 BEGIN CATCH
-    IF @@TRANCOUNT > 0          --here
-        ROLLBACK TRANSACTION;
+    IF @@TRANCOUNT > 0          
+        ROLLBACK TRANSACTION; -- Undo all changes from this transaction (both UPDATE)
     THROW;
 END CATCH;
 ```
 
 ## [THROW](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/throw-transact-sql) vs RAISERROR
-| | `THROW` | `RAISERROR` |
+| error | `THROW` | `RAISERROR` |
 | --- | --- | --- |
 | custom error | `THROW 50001, 'message', 1;` | `RAISERROR('message', 16, 1);` |
 | error number | must be >= 50000 | ad hoc message -> 50000 |
 | re-raise original error | `THROW;` (no arguments) keeps original number | replaces it |
 | formatted message | no | printf style `%s`, `%d` |
-| recommended | new code | formatting or old patterns |
+| recommended | new code | formatting or matching to old patterns |
 ```
 CREATE PROCEDURE ProcessOrder
     @OrderID INT,
@@ -962,14 +985,16 @@ BEGIN
         UPDATE Orders SET Quantity = @Quantity WHERE OrderID = @OrderID;
     END TRY
     BEGIN CATCH
-        EXEC LogError;
+        EXEC LogError;  -- Log the error before reraising
         THROW;
     END CATCH;
 END;
 
 -- RAISERROR with values
 RAISERROR('Insufficient stock for product "%s". Available: %d, Requested: %d',
-          16, 1, @ProductName, @CurrentStock, @RequestedQty); --here
+          16,  -- severity
+          1,   -- state
+          @ProductName, @CurrentStock, @RequestedQty); 
 ```
 
 ## nested error handling
@@ -986,7 +1011,7 @@ BEGIN
         COMMIT TRANSACTION;
     END TRY
     BEGIN CATCH
-        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; --here only outer rolls back
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; --only outer rolls back
         THROW;
     END CATCH;
 END;
@@ -1007,7 +1032,7 @@ END;
 - `SET XACT_ABORT ON` -> any runtime error rolls back the whole transaction, even without TRY...CATCH
 - best practice: `XACT_ABORT ON` + TRY...CATCH for procedures with many operations
 ```
-SET XACT_ABORT ON; --here
+SET XACT_ABORT ON;
 
 BEGIN TRY
     BEGIN TRANSACTION;
@@ -1018,24 +1043,32 @@ BEGIN TRY
 END TRY
 BEGIN CATCH
     IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; -- edge cases
-    EXEC LogError;
+    EXEC LogError; -- Rolling back by XACT_ABORT doesn't clear them.
     THROW;
 END CATCH;
 ```
 
-## note
-- recursive CTE: lesson's Numbers CTE goes to 1000 but uses `MAXRECURSION 366` -> error 530; I changed it to `n < 366`
-- `HumanResources.Employee` with `FirstName`/`ManagerID` doesn't exist in AdventureWorks(LT) -> treat the hierarchy example as pattern only
-- `ORDER BY` with ties (`OrderDate` only) -> `LAG`/moving average results can change between runs -> add a unique tiebreaker (`SalesOrderID`), I did in the examples
-- `LAST_VALUE` without frame: default `RANGE` includes peers (same `ORDER BY` value), so it returns the last tied row, not always the current row
-- `JSON_OBJECT`/`JSON_ARRAY` = SQL Server 2022+; `JSON_ARRAYAGG` and `JSON_CONTAINS` are newer (SQL Server 2025, Azure SQL, Fabric) -> check docs for your platform
-- regex comment "XX-XXXX" but pattern `[A-Z0-9]{4,6}` allows 4-6 chars
-- `REGEXP_INSTR` 5th argument `0` = return_option -> position where the match starts (1 = position after the match)
-- Jaro-Winkler is NOT phonetic (lesson heading says phonetic) -> it compares characters + common prefix; phonetic = `SOUNDEX`/`DIFFERENCE`
-- fuzzy "best" prefilter `LIKE 'Jo%'` misses typos in the first letters -> prefilter carefully
-- graph: lesson's sample data only inserts Alice -> Bob (ReportsTo) and Alice -> Carol (Knows) -> "who knows Alice" and "friends of friends" return nothing
-- `TotalDue` is a computed column in AdventureWorksLT -> lesson's `UPDATE ... SET TotalDue` fails, I changed it to `Freight`
-- `THROW` state range is 0-255 (lesson says 1-255); `THROW` doesn't give a stack trace (lesson says it does)
+## Notes
+
+### Errors / wrong results in lesson code
+- Recursive CTE: Numbers CTE goes to 1000 but uses `MAXRECURSION 366` -> error 530. Fixed with `n < 366`.
+- `TotalDue` is a computed column in AdventureWorksLT -> `UPDATE ... SET TotalDue` fails. Changed to `Freight`.
+- `HumanResources.Employee` with `FirstName`/`ManagerID` doesn't exist in AdventureWorks(LT) -> treat the hierarchy example as a pattern only.
+- Graph sample data only inserts Alice -> Bob (ReportsTo) and Alice -> Carol (Knows) -> "who knows Alice" and "friends of friends" return nothing.
+- Regex comment says "XX-XXXX", but `[A-Z0-9]{4,6}` allows 4-6 characters.
+- `REGEXP_REPLACE` backreferences use `\1`, `\2` (not `$1` as in the lesson) -> e.g. `'(\1) \2-\3'`.
+- Regex engine is RE2 (lesson says ECMAScript) -> no lookahead/lookbehind, so the credit-card mask `\d(?=[\d-]{4,})` likely fails (not tested).
+
+### General gotchas
+- Window functions: ordering only by `OrderDate` (ties) -> `LAG`/moving averages can change between runs. Add a unique tiebreaker (`SalesOrderID`).
+- `LAST_VALUE` without a frame: default `RANGE ... CURRENT ROW` includes peers -> returns the last tied row, not always the current row. Use `ROWS BETWEEN ... UNBOUNDED FOLLOWING`.
+- `JSON_OBJECT`/`JSON_ARRAY` = SQL Server 2022+. `JSON_ARRAYAGG` = Azure SQL + SQL Server 2025. `JSON_CONTAINS` = SQL Server 2025 only (preview).
+- `REGEXP_LIKE` returns a boolean -> use `WHERE REGEXP_LIKE(...)`, not `= 1`.
+- `REGEXP_INSTR` 5th argument (return_option): `0` = start of match, `1` = position after the match.
+- Jaro-Winkler is NOT phonetic: it compares characters and the common prefix. Phonetic = `SOUNDEX`/`DIFFERENCE`.
+- Fuzzy prefilter `LIKE 'Jo%'` misses typos in the first letters -> prefilter carefully.
+- `THROW` state range is 0-255 (lesson says 1-255). `THROW` doesn't give a stack trace.
+- `XACT_ABORT ON`: the transaction is already rolled back when CATCH runs, so a `LogError` insert there is kept. Without it, logging inside the open transaction gets rolled back.
 
 # Exercise
 [exercise](https://learn.microsoft.com/en-us/training/modules/write-advanced-sql-code/10-exercise-write-advanced-sql-code)
