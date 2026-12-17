@@ -252,6 +252,7 @@ flowchart LR
 - apps with one shared login (most web apps) -> the app sets the tenant on each connection with `sp_set_session_context`, the predicate reads `SESSION_CONTEXT()`
   - only the trusted app code may set it, from a verified token, never from a value the end user sent
   - use `@read_only = 1` so later code on the same connection can't change it
+- SQL Server requires CREATE FUNCTION to be in its own batch. GO is recognized by tools such as SSMS and sqlcmd
 ```
 CREATE SCHEMA Security;
 GO
@@ -276,6 +277,7 @@ RETURN SELECT 1 AS fn_SalesRepPredicate_Result
        OR IS_MEMBER('SalesManagers') = 1;
 GO
 
+-- Once you've defined your predicate functions, create a security policy that applies them to tables:
 -- one policy can cover several tables
 CREATE SECURITY POLICY TenantSecurityPolicy
 ADD FILTER PREDICATE Security.fn_TenantAccessPredicate(TenantID) ON dbo.Orders,
