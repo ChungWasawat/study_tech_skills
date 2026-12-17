@@ -1,373 +1,247 @@
-# DP-800 · 05 · Implement data security and compliance with SQL
+# DP-800 · 05 · Data security and compliance
 
-[Microsoft Learn module](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/) · [Practice lab](#practice-lab) · [Quick review](#quick-review)
+## 1. Which part needs protection?
 
-## 1. Start with the person and the data
+[Microsoft Learn · Unit 1](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/1-introduction)
 
-A distributor stores orders for many companies in one database. A support agent at company 42 needs to confirm the last four digits of a customer's phone number. The agent should never see company 51's orders. A supervisor can call customers back, but only within company 42. An auditor later asks who changed an order.
+A support agent opens an order. What should they see?
 
-One query raises four different questions. **Who connected? Which operation may they perform? Which rows qualify? Which values should they see?** Auditing gives us evidence about what happened.
-
-| Requirement | Control | What remains to solve |
+| Who runs the same query? | Orders returned | Phone on order 101 |
 |---|---|---|
-| Identify the caller | Microsoft Entra authentication | Decide what that identity may do |
-| Allow reading orders | SQL permissions and roles | Restrict each reader to their company |
-| Isolate companies | Row-Level Security (RLS) | Hide sensitive fields in visible rows |
-| Show a phone suffix | Dynamic Data Masking (DDM) | Protect against deliberate inference |
-| Protect stolen database files | Transparent Data Encryption (TDE) | Control access through a running database |
-| Keep specific values secret even from a DBA | Always Encrypted with separate key access | Protect the authorized application and keys |
-| Investigate changes | Auditing | Keep evidence available and tamper-resistant |
+| User without read access | Query denied | — |
+| Company 42 agent | 101, 103 | XXX-XXX-5678 |
+| Company 42 supervisor | 101, 103 | 0812345678 |
+| Company 51 agent | 102 | Order 101 hidden |
 
-This is **defense in depth**. If someone copies a backup, the phone mask does nothing for that copy. If a user signs in and runs a permitted query, TDE does nothing to hide its results. The threat determines which layer matters.
+- **Permissions** → Can I read the table?
+- **Row-Level Security** → Which orders belong to me?
+- **Masking** → How much of the phone number can I see?
+- **Encryption** → Where is the data readable? Who can use the key?
+- **Auditing** → Who accessed or changed it?
 
-**How to study this note.** Read sections 2–5, then run the practice lab to see three controls interact. Sections 6–8 follow the same data into logs, AI calls and APIs. Examples outside the lab are independent fragments. They assume the named objects and permissions exist. Platform support varies across SQL Server, Azure SQL Database and SQL database in Microsoft Fabric.
+## 2. Encryption · Where does it happen?
 
-## 2. Encryption · Who can recover the plaintext?
+[Microsoft Learn · Unit 2](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/2-design-implement-data-encryption)
 
-Suppose the distributor adds a payroll system. A stolen backup and an administrator reading salaries through SQL are different problems. Ask where decryption happens and who controls the key.
+**Can SQL Server read the salary?** Follow one path at a time. The green boxes show where encryption happens.
 
-| Approach | Where decryption happens | What the developer changes |
+```mermaid
+flowchart TD
+    subgraph Client["Client application"]
+        A["Salary = 50000"]
+        B["Always Encrypted<br/>Driver encrypts salary"]
+        A --> B
+    end
+    subgraph Server["SQL Server"]
+        C["SQL sees encrypted salary"]
+        D["SQL sees 50000"]
+        E["T-SQL encryption<br/>ENCRYPTBYKEY encrypts salary"]
+        F["TDE<br/>Storage engine encrypts pages on write"]
+        D --> E
+        D --> F
+    end
+    B -->|"Encrypted value"| C
+    A -->|"Original value via TLS"| D
+    classDef encrypt fill:#d1fae5,stroke:#047857,color:#064e3b,stroke-width:2px
+    class B,E,F encrypt
+```
+
+**TLS** protects the connection in both cases. With standard Always Encrypted, the salary stays encrypted even after SQL receives it.
+
+| Method | Where does decryption happen? | Who manages the keys? |
 |---|---|---|
-| TDE | Database engine, as it reads encrypted files | Usually nothing in application queries |
-| Column-level encryption with T-SQL | Database engine, when code opens a key and decrypts a value | Storage, queries and key permissions |
-| Always Encrypted, standard mode | Client driver with access to the key store | Driver settings, parameter binding and sometimes query design |
+| **TDE** | SQL reads encrypted files and decrypts them automatically | Azure SQL manages the key by default. You can choose your own key. On SQL Server, back up the TDE certificate and private key. |
+| **Column encryption with T-SQL** | SQL runs `DECRYPTBYKEY` | Database team controls the SQL keys and who can use them |
+| **Always Encrypted** | The client driver decrypts the result in standard mode | Your organization controls access to a key outside SQL. The app needs permission to use it. |
 
-### TDE protects files
+**Choose by risk**
 
-TDE encrypts data and log files on disk. Backups of a TDE-protected database are also encrypted. With certificate-based TDE on SQL Server, the certificate in `master` protects the database encryption key. Back up the certificate and private key securely. Restoring on another instance requires that protection material.
+- Someone steals a backup → **TDE**. A DBA running a normal query can still read the data.
+- A stored procedure needs to decrypt one column → **T-SQL encryption**.
+- Even the DBA shouldn't read salaries → **Always Encrypted**. Keep key access separate from DBA access.
 
-Azure SQL Database enables TDE by default for newly created databases. The service can manage the protector, or you can use a customer-managed key in Azure Key Vault. Fabric SQL database provides automatic encryption at rest. In all three cases, separately consider what a connected user can read.
+### Always Encrypted · What goes in Key Vault?
 
-### Always Encrypted separates key access from database access
-
-A payroll application may read a tax ID while the database administrator maintains indexes. Give the application identity access to the key store and keep that access separate from database administration.
-
-1. The **column master key (CMK)** lives in an external key store such as Azure Key Vault. SQL stores metadata that tells the driver where to find it.
-2. The **column encryption key (CEK)** encrypts the values. SQL stores a copy of this key wrapped by the CMK.
-3. An authorized driver uses the key store to unwrap the CEK. It encrypts input parameters before sending them to SQL and decrypts returned values on the client.
-
-This explains why a DBA who can read the database but lacks key access sees ciphertext. It also explains why a compromised authorized client is still a concern.
-
-| Standard mode | Two equal inputs produce | Useful for | Trade-off |
-|---|---|---|---|
-| Deterministic | Equal ciphertext under the same key and settings | Exact lookups, compatible equality joins and grouping | Repeated values reveal patterns |
-| Randomized | Different ciphertext with overwhelming probability | Values retrieved using another identifier | Ordinary server-side comparisons on the encrypted value are unavailable |
-
-**Predict the design.** Payroll looks up an employee by tax ID and displays salary. Use deterministic encryption for the exact tax ID lookup and randomized encryption for salary. If payroll later asks for `Salary > 50000`, revisit the design. Standard deterministic encryption preserves equality, not ordering. [Secure enclaves](https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/always-encrypted-enclaves) support additional operations on compatible deployments.
-
-```sql
--- Illustrative table definition. Provision PayrollCEK and its CMK first.
-CREATE TABLE dbo.Payroll (
-    EmployeeID int PRIMARY KEY,
-    TaxID char(11) COLLATE Latin1_General_BIN2
-        ENCRYPTED WITH (
-            COLUMN_ENCRYPTION_KEY = PayrollCEK,
-            ENCRYPTION_TYPE = DETERMINISTIC,
-            ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256'),
-    Salary money
-        ENCRYPTED WITH (
-            COLUMN_ENCRYPTION_KEY = PayrollCEK,
-            ENCRYPTION_TYPE = RANDOMIZED,
-            ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256')
-);
+```mermaid
+flowchart TD
+    V["Azure Key Vault or Windows Certificate Store<br/>Holds the column master key (CMK)"]
+    S["SQL database<br/>Encrypted column key (CEK) + encrypted salaries"]
+    D["Client driver"]
+    P["App sees 50000"]
+    S -->|"1. Returns encrypted key and data"| D
+    D -->|"2. Requests use of CMK"| V
+    V -->|"3. Returns unwrapped CEK"| D
+    D -->|"4. Uses CEK to decrypt salary"| P
 ```
 
-For a supporting .NET SQL driver, enable `Column Encryption Setting=Enabled`. Bind the lookup as a parameter matching the column type and length. A plaintext literal typed into an ordinary query window does not automatically become an encrypted parameter.
+**The vault holds the master key. The salaries stay in SQL.** The app can use the key through its identity. Each employee doesn't need a private copy.
 
-### Column-level encryption with T-SQL
-
-Choose this approach when database code must control decryption and the engine is trusted. A common hierarchy uses the database master key to protect a certificate's private key. The certificate protects a symmetric key, which encrypts the data.
-
-```sql
--- Assumes a database master key already exists.
-CREATE CERTIFICATE ContactCert WITH SUBJECT = 'Protect contact key';
-CREATE SYMMETRIC KEY ContactKey WITH ALGORITHM = AES_256
-    ENCRYPTION BY CERTIFICATE ContactCert;
-
-OPEN SYMMETRIC KEY ContactKey DECRYPTION BY CERTIFICATE ContactCert;
-DECLARE @cipher varbinary(8000) =
-    ENCRYPTBYKEY(KEY_GUID('ContactKey'), N'0123456789');
-SELECT CONVERT(nvarchar(20), DECRYPTBYKEY(@cipher)) AS WhileOpen;
-CLOSE SYMMETRIC KEY ContactKey;
-SELECT CONVERT(nvarchar(20), DECRYPTBYKEY(@cipher)) AS AfterClose;
-```
-
-Expect `0123456789` and then `NULL` in this session. The second result means the key is closed. The ciphertext still exists. Store ciphertext in a suitably sized `varbinary` column and convert decrypted bytes back to the original type.
-
-**Recall.** Would combining TDE and T-SQL encryption alone guarantee that a fully privileged database administrator cannot recover a salary? Consider who controls both layers.
-
-## 3. Dynamic Data Masking · What appears in the result?
-
-Support should confirm the last four digits of a phone number. Billing still needs the whole number. DDM changes what SQL returns to a reader without unmasking rights. The stored value stays intact.
-
-| Mask | Example use | Result |
+| Standard mode | Encrypt 50000 twice | Choose when |
 |---|---|---|
-| `default()` | Hide a number or string | Numeric zero or up to four X characters for a typical string |
-| `email()` | Show the first email character | `jXXX@XXXX.com` |
-| `random(1, 100)` | Obscure a numeric value | A number in the requested range, which may repeat |
-| `partial(0, "XXX-XXX-", 4)` | Confirm a phone suffix | `0812345678` becomes `XXX-XXX-5678` |
+| Deterministic | Same encrypted value | Exact lookup such as `TaxID = @id`. Repeated values reveal patterns. |
+| Randomized | Different encrypted values | Fetch salary by employee ID. No ordinary comparison on salary. |
 
-Read `partial` from left to right. Keep zero initial characters, insert the displayed padding, then keep four final characters. The padding determines the appearance of the output.
+- `Salary > 50000` → neither standard mode supports this range search. Check secure enclave support.
+- Client → use a compatible driver, `Column Encryption Setting=Enabled` and matching parameter types.
+- T-SQL encryption → open symmetric key → `ENCRYPTBYKEY` → store as `varbinary` → close key. Reopen it before `DECRYPTBYKEY`.
 
-```sql
-ALTER TABLE dbo.Customers ALTER COLUMN Phone
-    ADD MASKED WITH (FUNCTION = 'partial(0, "XXX-XXX-", 4)');
+## 3. Dynamic Data Masking · Same value, different display
 
-GRANT SELECT ON dbo.Customers TO SupportReaders;
-GRANT UNMASK ON dbo.Customers(Phone) TO CallbackSupervisors;
-```
-
-A supervisor needs read access as well. `UNMASK` alone grants no rows. On SQL Server 2022 and later and Azure SQL Database, you can scope it to a column, table, schema or database. Principals with database `CONTROL`, including `db_owner` members, can see unmasked values. Test as the intended reader.
-
-**Where masking fails.** On an ordinary masked salary column, a query with `WHERE Salary > 100000` can reveal that a person exceeds the threshold even when the displayed salary is zero. If support needs only the suffix and has broad query freedom, consider a view exposing only the suffix and remove direct table access. Use sanitized data for untrusted test environments.
-
-## 4. Row-Level Security · Which rows qualify?
-
-The same support query runs for both companies. Assume these three orders exist.
-
-| OrderID | TenantID | Amount |
-|---:|---:|---:|
-| 101 | 42 | 500 |
-| 102 | 51 | 800 |
-| 103 | 42 | 300 |
-
-Company 42 runs `SELECT SUM(Amount) FROM dbo.Orders`. Predict the answer before continuing.
-
-A **security policy** attaches a rule to a table. An inline table-valued function evaluates the rule against a candidate row. Returning a row means the condition passes. Returning no rows means it fails. Even `SELECT 0` returns a row, so the `WHERE` condition matters.
-
-The filter admits orders 101 and 103. The aggregate receives only those rows and returns **800**. A missing filter in application code no longer exposes the entire table.
-
-| Predicate | Question it answers | What the caller observes |
-|---|---|---|
-| Filter | Which existing rows can I read, update or delete? | Hidden rows silently disappear. An update targeting one may affect zero rows. |
-| Block, `AFTER INSERT` or `AFTER UPDATE` | Is the proposed new row allowed? | A violating write fails with an error. |
-| Block, `BEFORE UPDATE` or `BEFORE DELETE` | May I change or remove a row in its current state? | A violating operation fails even if I can read the row. |
-
-**Why both filter and block?** A company 42 user can see order 101. With only a filter, changing its tenant to 51 may succeed and make it disappear from the user's next query. An `AFTER UPDATE` check prevents that reassignment. The existing filter already excludes order 102 from updates and deletes.
-
-### Choose a trustworthy source of identity
-
-- **Individual SQL users.** A mapping table can associate `USER_NAME()` with one or more tenants. The lab uses this approach. A database principal ID and an employee ID belong to separate numbering systems unless you deliberately map them.
-- **Shared application identity.** A trusted application can establish a verified tenant for each checked-out connection using `sp_set_session_context`. The predicate can compare the row's tenant to `TRY_CONVERT(int, SESSION_CONTEXT(N'TenantID'))`. Test missing context and connection reuse. Anyone who can set arbitrary tenant values on their own connection can undermine this design.
-- **Managers.** `IS_MEMBER('SalesManagers') = 1` alone admits every manager to every row if used as an unrestricted `OR`. For team-only access, match manager to subordinate through a maintained relationship table. For deep hierarchies, consider precomputing the allowed pairs and indexing them.
-
-Check the policy before debugging application filters.
-
-```sql
-SELECT p.name, p.is_enabled, OBJECT_NAME(r.target_object_id) AS TargetTable,
-       r.predicate_type_desc, r.operation_desc, r.predicate_definition
-FROM sys.security_policies AS p
-JOIN sys.security_predicates AS r ON r.object_id = p.object_id;
-```
-
-**Recall.** Why can a user receive zero affected rows in one update and an error in another? Identify whether SQL rejected an existing row or a proposed new value.
-
-## 5. Permissions and identity · What can the caller do?
-
-Authentication establishes identity. Authorization determines which actions SQL permits. A valid Entra token can get an application through authentication while a missing `SELECT` grant still stops its query.
-
-### Choose a permission scope
-
-In SQL Server, permissions can apply at server, database, schema, object and sometimes column level. A schema grant covers relevant future objects too. That saves work when a new sales table appears, but it can expose a payroll table accidentally created in the same schema.
-
-```sql
-CREATE ROLE SalesReaders;
-GRANT SELECT ON SCHEMA::Sales TO SalesReaders;
-ALTER ROLE SalesReaders ADD MEMBER Alice;
-GRANT SELECT ON Sales.Orders TO Alice;
-REVOKE SELECT ON Sales.Orders FROM Alice;
-```
-
-**Can Alice still read orders?** Yes, assuming no other restrictions. The final statement removed her direct grant. Her role still supplies the permission.
-
-| Statement | Effect |
-|---|---|
-| `GRANT` | Adds a permission through the specified path |
-| `REVOKE` | Removes an explicit grant or denial at that scope. Other paths can remain. |
-| `DENY` | Explicitly blocks access and generally takes precedence over grants |
-
-One compatibility exception is a column grant overriding a table denial. Owners and SQL Server system administrators also require special consideration. Verify effective access under the intended identity.
-
-```sql
--- Run under the identity you are investigating.
-SELECT USER_NAME() AS DatabaseUser;
-SELECT * FROM sys.fn_my_permissions(N'Sales.Orders', N'OBJECT');
-```
-
-`sys.database_permissions` shows explicit permission entries. A search for Alice alone can miss role grants. Effective object permission also tells you little about which rows an RLS policy admits.
-
-### Connect an Azure application without storing a password
-
-Enable a managed identity on the application, configure Microsoft Entra access for Azure SQL, create a corresponding database user and grant its job-specific permissions. The driver obtains an access token using the identity.
-
-```sql
--- Azure SQL Database, assuming the managed identity and SalesReaders exist.
-CREATE USER [OrderWebApp] FROM EXTERNAL PROVIDER;
-ALTER ROLE SalesReaders ADD MEMBER [OrderWebApp];
-```
-
-```text
-Server=tcp:example.database.windows.net,1433;Database=Orders;Authentication=Active Directory Managed Identity;Encrypt=True;TrustServerCertificate=False;
-```
-
-This .NET example uses a system-assigned identity. A **system-assigned** identity follows the application's lifecycle. A **user-assigned** identity survives replacement of the host and can be attached to several resources. Sharing one also shares its permissions and makes the applications harder to distinguish in logs.
-
-If a legacy integration still needs a secret, keep it out of source control, restrict access and rotate it. Transport encryption protects the connection. It does not decide what the application may query.
-
-## 6. Auditing · What evidence will we have?
-
-An auditor asks who changed order 101 last Tuesday. A log of successful sign-ins can tell you who connected. It cannot establish which statement changed the order. Start with the question, then select the events, destination and retention policy.
-
-| Platform | Where to start | Evidence destination |
-|---|---|---|
-| SQL Server | Server audit plus audit specifications | Audit files or supported Windows event logs |
-| Azure SQL Database | Logical server or database auditing policy | Azure Storage, Log Analytics or Event Hubs |
-| Fabric SQL database | Check supported SQL auditing and Fabric activity events for the workload | Verify event coverage in the available audit and Microsoft Purview tools |
-
-### SQL Server separates where from what
-
-The **server audit** selects where events go. An **audit specification** selects what to record. Enable both. The following SQL Server example assumes a configured, enabled server audit named `OrderAudit` and runs in the target database.
-
-```sql
-CREATE DATABASE AUDIT SPECIFICATION OrderChanges
-FOR SERVER AUDIT OrderAudit
-ADD (INSERT, UPDATE, DELETE ON OBJECT::dbo.Orders BY public),
-ADD (DATABASE_ROLE_MEMBER_CHANGE_GROUP)
-WITH (STATE = ON);
-```
-
-Use a server audit specification for instance-wide coverage such as `FAILED_LOGIN_GROUP`. Some groups, including `DATABASE_PERMISSION_CHANGE_GROUP`, can be selected at either scope. The scope changes which databases are covered.
-
-```sql
--- SQL Server file target. Adjust the path to the actual audit destination.
-SELECT event_time, succeeded, session_server_principal_name,
-       database_name, object_name, statement
-FROM sys.fn_get_audit_file(N'C:\AuditLogs\*.sqlaudit', DEFAULT, DEFAULT)
-WHERE event_time >= DATEADD(day, -7, SYSUTCDATETIME())
-  AND object_name = N'Orders'
-ORDER BY event_time DESC;
-```
-
-A statement record may omit the exact row values or reflect a transaction later rolled back. For a history of committed row versions, consider temporal tables alongside auditing. For a shared application login, correlate SQL events with a trusted application record of the end user.
-
-### Design for investigations and retention
-
-- **Volume.** A broad group such as `BATCH_COMPLETED_GROUP` can generate substantial traffic. Check what the target platform supports and measure volume before extending retention.
-- **Failure.** On SQL Server, `CONTINUE` favors availability when the audit cannot write. `FAIL_OPERATION` can reject audited operations. `SHUTDOWN` can stop the instance. Choose deliberately and test outside production.
-- **Protection.** If the requirement is seven years, configure an appropriate immutable storage policy for that period. Separate storage administration from database administration and verify the retention settings. A separate container alone offers no guarantee against deletion.
-- **Detection.** Use Log Analytics for investigation and alerts, or Event Hubs to stream events to another system. For Azure SQL, a logical server policy covers its databases. Overlapping database policies can produce duplicate records.
-
-```kusto
-// Log Analytics when events are routed to AzureDiagnostics
-AzureDiagnostics
-| where TimeGenerated > ago(7d)
-| where Category == "SQLSecurityAuditEvents"
-| summarize Events=count() by server_principal_name_s, client_ip_s
-| order by Events desc
-```
-
-**Check your design.** Perform one permitted change on synthetic data. Find its time, principal and statement in the destination. Then ask whether the logged principal identifies a human or a shared service.
-
-## 7. Secure AI calls · Which identity crosses each boundary?
-
-The distributor wants to create embeddings for product descriptions. An embedding is an array of numbers representing the text. The model receives the input text, so deciding which columns leave the database is a security decision.
+[Microsoft Learn · Unit 3](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/3-design-implement-dynamic-data-masking)
 
 ```mermaid
 flowchart LR
-    A[Order application] -->|App identity| B[Azure SQL Database]
-    B -->|SQL server identity| C[Azure OpenAI]
+    A["Stored phone<br/>0812345678"] --> B{"Reader has UNMASK?"}
+    B -->|No| C["XXX-XXX-5678"]
+    B -->|Yes| D["0812345678"]
 ```
 
-| Connection | Who requests access? | Where is access granted? |
+```sql
+-- Existing phone column. Keep 0 at the start and 4 at the end.
+ALTER TABLE dbo.Customers ALTER COLUMN Phone
+ADD MASKED WITH (FUNCTION = 'partial(0, "XXX-XXX-", 4)');
+
+GRANT UNMASK ON dbo.Customers(Phone) TO CallbackSupervisors;
+```
+
+| Function | Example output |
+|---|---|
+| `default()` | `XXXX` for a long string, `0` for a number |
+| `email()` | `jXXX@XXXX.com` |
+| `random(1,100)` | A number from 1 to 100 |
+| `partial(0,"XXX-XXX-",4)` | `XXX-XXX-5678` |
+
+- `UNMASK` still requires read access. Column-level grants work in Azure SQL Database and SQL Server 2022+.
+- **Limit** → `WHERE Salary > 100000` can reveal who earns more than 100000 even if every displayed salary is zero.
+
+## 4. Row-Level Security · Same query, different rows
+
+[Microsoft Learn · Unit 4](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/4-design-implement-row-level-security)
+
+```sql
+SELECT OrderID FROM dbo.Orders;
+```
+
+```mermaid
+flowchart LR
+    A["101 · Company 42"] --> P{"Does this row belong<br/>to company 42?"}
+    B["102 · Company 51"] --> P
+    C["103 · Company 42"] --> P
+    P -->|Yes| D["Return 101 and 103"]
+    P -->|No| E["Hide 102"]
+```
+
+- **Predicate** = function that checks each row. A returned row means pass. No row means fail. Even `SELECT 0` returns a row.
+- **Policy** = attaches that function to a table.
+- **Identity** = map database users to companies. For a shared login, the trusted app must set the verified tenant on each connection. Never trust a tenant ID just because the caller supplied it.
+
+| Company 42 tries to… | Rule | Result |
 |---|---|---|
-| Application to database | App managed identity | SQL user, role and procedure permissions |
-| Database to model | Azure SQL logical server managed identity in this design | Azure RBAC on the AI resource |
+| Update order 102 | Filter | 0 rows changed. Order 102 is hidden. |
+| Move order 101 to company 51 | Block after update | Error. The new owner fails the check. |
+| Insert an order for company 51 | Block after insert | Error. The new row fails the check. |
 
-Giving the app permission to execute a procedure does not automatically authorize the SQL server to call the model. A successful SQL login followed by an HTTP 403 is a reason to inspect the second relationship and network restrictions.
+**Why add a block?** With only a filter, the move could succeed and order 101 would disappear from the agent's next query.
 
-### Build a narrow operation
+## 5. Permissions and managed identity
 
-1. Enable the logical server's managed identity. Grant an appropriate role such as **Cognitive Services OpenAI User** on the intended Azure OpenAI resource.
-2. Configure a database-scoped credential for the endpoint. The resource ID below identifies the token audience. It contains no API key.
-3. Put the approved URL and deployment inside a controlled procedure. Accept a product ID and retrieve only approved text. Restrict execution and configure the underlying credential and external endpoint permissions for the procedure's execution context.
-4. Limit input size and call frequency. Record the caller, duration, endpoint, real outcome and request size without logging sensitive text by default.
+[Microsoft Learn · Unit 5](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/5-design-implement-object-level-permissions)
 
-```sql
--- Azure SQL example. Replace the hostname with the actual resource.
-CREATE DATABASE SCOPED CREDENTIAL [https://example.openai.azure.com]
-WITH IDENTITY = 'Managed Identity',
-     SECRET = '{"resourceid":"https://cognitiveservices.azure.com"}';
+```mermaid
+flowchart LR
+    A["App Service"] -->|"Managed identity"| B["Entra issues token"]
+    B --> C["SQL user"]
+    C --> D["SalesReaders role"]
+    D -->|"SELECT"| E["Sales schema"]
 ```
 
-The following fragment illustrates the call after the procedure has selected `@ApprovedText` and set `@FixedDeploymentUrl` to a supported embeddings URL for the same host. Verify the deployment and API version for your resource.
+```sql
+-- Assume the app identity, role and schema already exist.
+CREATE USER [OrderWebApp] FROM EXTERNAL PROVIDER;
+ALTER ROLE SalesReaders ADD MEMBER [OrderWebApp];
+GRANT SELECT ON SCHEMA::Sales TO SalesReaders;
+```
+
+- **Authentication** → Who are you? Managed identity lets the app sign in without storing a password.
+- **Authorization** → What can you do? The schema grant covers future tables too.
+- **System-assigned** → deleted with the Azure resource. **User-assigned** → can survive replacement or be shared.
+
+| SQL | Meaning |
+|---|---|
+| `GRANT` | Give access |
+| `REVOKE` | Remove a grant or denial. Access through a role can remain. |
+| `DENY` | Usually blocks other grants. A column grant can override a table denial. |
+
+Still able to read after `REVOKE`? Check role membership and run `SELECT * FROM sys.fn_my_permissions('Sales.Orders','OBJECT');` as that user.
+
+## 6. Auditing · What happened, and where is the evidence?
+
+[Microsoft Learn · Unit 6](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/6-implement-auditing)
+
+```mermaid
+flowchart LR
+    A["WHAT<br/>Order updates"] --> B["SQL Server audit specification"]
+    B --> C["WHERE<br/>Server audit"]
+    C --> D["Audit file or Windows log"]
+```
+
+| Azure SQL destination | Use it for |
+|---|---|
+| Blob Storage | Keep evidence. Use immutable storage if deletion must be prevented. |
+| Log Analytics | Search activity and trigger alerts |
+| Event Hubs | Send events to another monitoring system |
+
+- Who changed an order? Capture updates. Login events alone only tell you who connected.
+- Shared app login? Match the SQL event to the app's user log.
+- Need seven years of evidence? Set retention, separate admin permissions and test retrieval. An audit record may lack the old and new values.
+
+## 7. AI endpoints · Which identity needs access?
+
+[Microsoft Learn · Unit 7](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/7-secure-model-endpoints)
+
+```mermaid
+flowchart LR
+    A["App"] -->|"App identity<br/>EXECUTE procedure"| B["Azure SQL"]
+    B -->|"SQL server identity<br/>Azure RBAC role"| C["Azure OpenAI"]
+```
+
+**SQL login works but the model returns HTTP 403?** Check the second arrow. The SQL server identity needs access to the model, for example through `Cognitive Services OpenAI User`.
+
+- Use a database-scoped credential for the endpoint. Send only approved fields.
+- `sp_invoke_external_rest_endpoint` returns a response containing the HTTP status and model output.
+- Log caller, input size, duration and actual status. Watch for cost spikes.
 
 ```sql
-DECLARE @payload nvarchar(max) = JSON_OBJECT('input': @ApprovedText);
-DECLARE @response nvarchar(max), @rc int;
-
-EXEC @rc = sys.sp_invoke_external_rest_endpoint
-    @url = @FixedDeploymentUrl,
-    @method = 'POST',
-    @credential = [https://example.openai.azure.com],
-    @payload = @payload,
-    @response = @response OUTPUT;
-
-SELECT @rc AS ProcedureReturnCode,
-       JSON_VALUE(@response, '$.response.status.http.code') AS HttpStatus,
+-- An embedding is an array of numbers. Read it with JSON_QUERY.
+SELECT JSON_VALUE(@response, '$.response.status.http.code') AS HttpStatus,
        JSON_QUERY(@response, '$.result.data[0].embedding') AS Embedding;
 ```
 
-**Read the response carefully.** The procedure returns zero for HTTP 2xx, an HTTP error code for other HTTP responses, and can throw when the call cannot be completed. Handle exceptions separately. `JSON_VALUE` extracts the scalar status. `JSON_QUERY` preserves the embedding array. Check for a missing array even after HTTP success.
+## 8. Data APIs · What can the caller ask for?
 
-For Azure Machine Learning, verify that endpoint's token audience and permissions independently. Batch jobs may also need storage access. In Fabric, check tenant settings, workspace permissions and capacity for the specific AI feature.
+[Microsoft Learn · Unit 8](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/8-secure-graphql-rest-mcp-endpoints)
 
-**Recall.** An app can read product text but its model call fails. Which identity should have the model role? Follow the outgoing request.
-
-## 8. Secure data APIs · What can a client ask for?
-
-A public catalog may expose product names and prices. Internal cost, unpublished products and supplier notes must remain private. Start with the permitted result, then test every route that can produce it.
-
-| Interface | Main risk | Controls to check |
+| API | Example risk | Limit |
 |---|---|---|
-| GraphQL | Flexible field selection and costly nested relationships | Entity and field permissions, relationship review, supported cost or depth limits |
-| REST | Requesting another customer's resource by changing an ID | Validate inputs and authorize each action and row |
-| Model Context Protocol (MCP) | An agent requests unexpected data or follows instructions embedded in content | Narrow tools, allowed operations, bounded output and logging |
+| GraphQL | Client asks for `CostPrice` | Allow only public fields |
+| REST | Client changes the order ID in the URL | Check ownership on each request |
+| MCP | AI agent asks for all customer data | Offer specific tools, limit rows and log calls |
 
-### GraphQL and REST with Data API builder
+**Example · Public catalog**
 
-A read-only role can still disclose every column. Define the allowed fields and rows separately. This illustrative fragment belongs under `entities` in a Data API builder configuration.
-
-```json
-{
-  "Product": {
-    "source": "dbo.Products",
-    "permissions": [
-      {
-        "role": "anonymous",
-        "actions": [
-          {
-            "action": "read",
-            "fields": { "include": ["ProductID", "Name", "Price"] },
-            "policy": { "database": "@item.IsPublic eq true" }
-          }
-        ]
-      }
-    ]
-  }
-}
+```mermaid
+flowchart LR
+    A["All products"] -->|"Row rule<br/>IsPublic = true"| B["Public products"]
+    B -->|"Field rule<br/>Name and Price"| C["Chair · 900"]
+    B -.->|"Excluded"| D["CostPrice"]
 ```
 
-The field list limits what is returned. The policy limits which products qualify. Test a private product ID, a request for `CostPrice` and an attempted update separately. Disabling GraphQL introspection reduces discoverability, but a caller who knows the field name must still be denied.
+- Read-only access can still leak costs. Limit both rows and fields.
+- With a shared API login, `ORIGINAL_LOGIN()` identifies the SQL connection. Use verified user claims to check ownership.
+- Private endpoint + correct DNS → private network path. SQL permissions still apply.
 
-Configure the authentication provider under `runtime.host.authentication` for authenticated routes. If Data API builder connects through one service identity, `ORIGINAL_LOGIN()` identifies that SQL login. To authorize individual customers, use verified identity claims in a supported policy or explicitly configure trusted identity propagation. A customer ID supplied in the URL proves nothing about ownership.
-
-### MCP and network access
-
-Offer a tool such as `GetPublicProduct(productId)` backed by a restricted view or procedure. Give the database identity only the access that operation needs. A keyword check for `UPDATE` can reject a harmless field named `LastUpdated` while failing to define which data a query may read. An allow-list of operations and objects is easier to verify. Cap rows, paginate results and log tool use. A row limit alone cannot prevent many small reads.
-
-For an Azure SQL private path, connect the API host to the appropriate virtual network, configure a private endpoint and verify DNS resolution from the host. Disable public access when the private route is ready and required. Public IP firewall rules serve a different purpose. A private web server address in a public IP rule does not establish private connectivity.
-
-**Recall.** A user knows the private product's ID and the API schema. Which controls still prevent disclosure?
+<details>
+<summary>Optional SQL lab · Test masking, RLS and permissions together</summary>
 
 ## Practice lab
 
@@ -470,29 +344,6 @@ SELECT USER_NAME() AS RestoredUser;
 Expect zero rows changed for order 102. For order 101, expect an error identifying the block predicate. A generic permission error means the test did not reach the intended check. Rerun part C to confirm the original orders are still visible. Dispose of the practice database when finished.
 
 [Continue with the Microsoft Learn exercise](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/9-exercise-implement-security-features)
-
-## Quick review
-
-Cover the answers and explain each decision aloud. For each answer, name one alternative and explain where it falls short.
-
-| Scenario | Decision and reason |
-|---|---|
-| A backup leaves the building. | TDE protects the files. Secure and test recovery of the key material separately. |
-| A DBA must maintain a database without reading tax IDs. Exact lookup is required. | Standard deterministic Always Encrypted supports equality. Separate key-store rights from database administration. |
-| A user needs one phone suffix. | DDM limits ordinary display. For stronger isolation expose only the suffix through a restricted interface. |
-| A tenant can change a visible row so that it belongs to another tenant. | Add an after-update block predicate to check the new tenant. A filter alone checks visibility of the old row. |
-| A direct grant was removed but reads still work. | Inspect role membership and schema grants. Check effective permissions as the reader. |
-| An app deployment must survive host replacement with the same Azure identity. | A user-assigned managed identity has a lifecycle separate from its host. |
-| Audit logs must survive deletion attempts for seven years. | Combine relevant events, immutable retention and separate administration. Test retrieval. |
-| An embedding arrives as an array but the SQL expression returns NULL. | Inspect the response wrapper and status. Use `JSON_QUERY` for an array and `JSON_VALUE` for a scalar. |
-| A product API leaks costs despite being read-only. | Restrict the fields. Read-only permissions still allow reading every exposed field. |
-
-**Final self-test.** A supervisor from company 51 joins the distributor. Sketch the smallest change to the lab that lets them call their own customers. Predict which order they see.
-
-<details>
-<summary>Check your answer</summary>
-
-Create a user for the supervisor, add them to `StudyReaders`, grant column-level `UNMASK` on `Phone` and insert a mapping for tenant 51 only. The existing policy admits order 102, with phone `0823456789`. No new predicate or table is required.
 
 </details>
 
