@@ -1,10 +1,26 @@
 # Module 1
 ## intro
-- scenario: e-commerce app on Azure SQL Database, holiday sale -> throughput drops, timeouts
-  - under-provisioned? table scans instead of seeks? blocking chains? bad plan?
-  - each question -> different tool + different fix
-- performance problems rarely have one cause: hardware config x concurrency x query execution x workload
-- slow query at peak can cascade into an outage; wrong isolation level -> stale reads or long blocking
+- scenario: online shop on Azure SQL DB gets slow and times out during a sale
+- "slow" has many causes -> each needs a different tool
+
+| cause | tool | module |
+| --- | --- | --- |
+| database too small | service tier / settings | 2 |
+| sessions read/lock the same rows | isolation levels | 3 |
+| one bad query | execution plan + DMVs | 4 |
+| query got slower after a change | Query Store | 5 |
+| sessions wait on each other / deadlock | blocking DMVs + Extended Events | 6 |
+
+```mermaid
+flowchart LR
+    A[it's slow] --> B{all queries or one?}
+    B -->|all| C[check tier / resources]
+    B -->|one| D[plan + DMVs]
+    D --> E{was it fast before?}
+    E -->|yes| F[Query Store: regression]
+    A --> G{waiting, not running?}
+    G -->|yes| H[blocking / deadlocks]
+```
 
 ## what I'll learn
 - [ ] recommend configurations: service tiers, compute tiers, resource limits
@@ -15,171 +31,228 @@
 
 # Module 2
 ## [resource models](https://learn.microsoft.com/en-us/azure/azure-sql/database/service-tiers-sql-database-vcore)
-| model | what | notes |
+- first decision when sizing Azure SQL Database: how you buy resources
+
+| model | what you choose | why pick it |
 | --- | --- | --- |
-| vCore | choose cores, memory, storage, hardware, tier separately | maps to on-prem CPU/memory, reserved pricing + Azure Hybrid Benefit, recommended for new deployments + migrations |
-| DTU | CPU + memory + I/O bundled into one unit (Basic, Standard, Premium) | simple preconfigured packages, no separate resource dimensions |
+| vCore | number of cores, hardware generation, service tier, storage, separately | maps to on-prem sizing (8 cores on-prem -> ~8 vCores), reserved capacity + Azure Hybrid Benefit discounts, recommended for new deployments and migrations |
+| DTU | one bundled unit of CPU + memory + IO (Basic, Standard, Premium) | simple fixed packages; but you can't scale CPU without also paying for IO |
+
+- exam angle: "need to control CPU and storage independently" / "use existing SQL licenses" -> vCore
 
 ## vCore service tiers
+- the tier decides the storage architecture, which decides latency, max size and availability
+
 | feature | General Purpose | Business Critical | Hyperscale |
 | --- | --- | --- | --- |
-| storage | remote (Azure Blob/premium storage), 5-10 ms latency | local SSD, 1-2 ms latency | decoupled page servers + local SSD cache |
-| max storage | 4 TB | 4 TB | 128 TB |
-| max IOPS per vCore | 320 | 4,000 | 5,500 |
-| HA replicas | 1 (spare node, no read replica) | Always On AG, 3 secondaries, 1 free readable | 0-4 HA replicas + named replicas |
-| failover | Service Fabric moves compute, reattaches remote files | fastest (synchronous replicas) | configurable |
-| best for | budget, moderate latency | low latency, high I/O, ~2.7x GP cost | large DBs, fast scaling without data copy |
+| storage | remote premium storage, ~5-10 ms IO latency | local SSD on the compute node, ~1-2 ms | page servers + local SSD cache on compute |
+| max data size | 4 TB | 4 TB | 128 TB |
+| IOPS per vCore | ~320 | ~4,000 | ~5,500 (cache dependent) |
+| HA | 1 node + spare; on failure compute moves and reattaches remote files | Always On AG: 1 primary + 3 secondaries, 1 readable for free | 0-4 HA replicas + named replicas |
+| failover | slower (new node must start + warm cache) | fastest (synchronous replicas ready) | fast; depends on replicas |
+| best for | most workloads, budget | low latency, IO heavy, critical OLTP (~2.7x GP cost) | very large or fast-growing DBs; scale without copying data, fast backups/restores |
+
+- why Hyperscale scales fast: storage is separate from compute, so adding compute or a replica doesn't copy the data
 
 ## compute tiers
+
 | tier | billing | use |
 | --- | --- | --- |
-| provisioned | fixed vCores, hourly | predictable workload |
-| [serverless](https://learn.microsoft.com/en-us/azure/azure-sql/database/serverless-tier-overview) | auto-scale vCores, per second | intermittent/dev; GP + Hyperscale; auto-pause only GP |
+| provisioned | fixed vCores, billed hourly whether used or not | steady, predictable workloads |
+| [serverless](https://learn.microsoft.com/en-us/azure/azure-sql/database/serverless-tier-overview) | min-max vCores, scales automatically, billed per second for what's used | intermittent / unpredictable use, dev/test |
+
+- serverless is available in General Purpose and Hyperscale; **auto-pause** (no compute bill while idle) only in General Purpose
+- downside of auto-pause: first connection after a pause waits for resume (cold start), cache is empty -> not for apps that need instant response
 
 ## match config to workload
-| need | choose |
-| --- | --- |
-| consistent < 2 ms latency | Business Critical |
-| > 4 TB or fast growth | Hyperscale |
-| read-heavy | BC free read replica / Hyperscale named replicas |
-| predictable cost | GP provisioned |
-| intermittent usage | serverless (GP/Hyperscale) |
-| highest availability | Business Critical |
+
+| need | choose | reason |
+| --- | --- | --- |
+| consistent < 2 ms IO latency | Business Critical | local SSD |
+| > 4 TB or fast growth | Hyperscale | up to 128 TB, no data copy on scale |
+| read-heavy reports | BC free readable secondary / Hyperscale named replicas | offload reads (`ApplicationIntent=ReadOnly`) |
+| predictable cost | GP provisioned | fixed hourly price |
+| used a few hours a day | serverless (GP for auto-pause) | pay per second, pause when idle |
+| highest availability | Business Critical (zone redundant) | 3 synchronous secondaries |
 
 ## database-level settings
+- after the tier, a few settings change how the engine uses those resources
+
 ### MAXDOP
-- max threads per query; default **8** (older DBs before Sept 2020 = 0 unlimited -> one analytic query starves OLTP)
-- avoid MAXDOP 0 in production; can set different value for secondaries; override per query
+- max degree of parallelism = max number of threads one query may use
+- why it matters: a single big analytic query with unlimited parallelism can take every core and starve the many small OLTP queries
+- Azure SQL DB default **8**; databases created before Sept 2020 may still have 0 (= unlimited) -> check it
+- avoid 0 in production; you can set a different value for readable secondaries (reporting) and override per query
 ```
-ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 8;                     --here
-ALTER DATABASE SCOPED CONFIGURATION FOR SECONDARY SET MAXDOP = 4;
-SELECT ... FROM dbo.Orders OPTION (MAXDOP 1);                           -- per query
+ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 8;
+ALTER DATABASE SCOPED CONFIGURATION FOR SECONDARY SET MAXDOP = 4;   -- read replicas
+SELECT ... FROM dbo.Orders OPTION (MAXDOP 1);                       -- one query, no parallelism
 ```
+
 ### [automatic tuning](https://learn.microsoft.com/en-us/azure/azure-sql/database/automatic-tuning-overview)
+- Azure watches the workload (through Query Store) and fixes some problems itself
+
 | option | does | default |
 | --- | --- | --- |
-| `FORCE_LAST_GOOD_PLAN` | regression detected -> force previous faster plan | ON |
-| `CREATE_INDEX` | create + verify missing indexes | OFF |
-| `DROP_INDEX` | drop unused/duplicate indexes (never unique/PK) | OFF |
-- every change validated (30 min - 72 h) -> reverted automatically if worse
+| `FORCE_LAST_GOOD_PLAN` | a query gets a new, slower plan (plan regression) -> force the previous faster plan | ON |
+| `CREATE_INDEX` | create indexes it thinks are missing, then verify they help | OFF |
+| `DROP_INDEX` | drop unused / duplicate indexes (never unique or PK) | OFF |
+
+- every action is validated (30 min to 72 h of measurements) and reverted automatically if performance got worse -> low risk to enable
 ```
 ALTER DATABASE CURRENT
-SET AUTOMATIC_TUNING (FORCE_LAST_GOOD_PLAN = ON, CREATE_INDEX = ON, DROP_INDEX = OFF); --here
+SET AUTOMATIC_TUNING (FORCE_LAST_GOOD_PLAN = ON, CREATE_INDEX = ON, DROP_INDEX = OFF);
 ```
+
 ### compatibility level
-- new DBs -> 170 (highest); existing DBs never upgraded automatically (BACPAC import keeps source level)
+- decides which optimizer behaviors (Intelligent Query Processing features) the database uses
+- new databases get the latest (170); existing databases keep their level forever unless you change it (also a BACPAC import keeps the source level) -> migrated DBs often miss newer features
+
 | level | unlocks |
 | --- | --- |
 | 150 | batch mode on rowstore, table variable deferred compilation, scalar UDF inlining |
-| 160 | parameter sensitive plan (PSP) optimization, CE feedback |
+| 160 | parameter sensitive plan (PSP) optimization, cardinality estimation (CE) feedback |
 | 170 | optional parameter plan optimization |
-- upgrade: Query Store baseline -> upgrade in test -> compare -> force old plan if regression
+
+- upgrading can make some queries slower -> safe process: Query Store captures a baseline -> raise level in test -> compare -> force the old plan for any query that regressed
 ```
-ALTER DATABASE CURRENT SET COMPATIBILITY_LEVEL = 170; --here
+ALTER DATABASE CURRENT SET COMPATIBILITY_LEVEL = 170;
 ```
+
 ### OPTIMIZE_FOR_AD_HOC_WORKLOADS
-- many single-use plans crowd out reused ones -> first run caches only a small stub, full plan on 2nd run
+- problem: apps that build SQL strings (not parameterized) create thousands of plans used once -> plan cache fills with junk, useful plans get evicted
+- ON -> first execution caches only a small stub; full plan cached only if the same query runs a second time
 ```
-ALTER DATABASE SCOPED CONFIGURATION SET OPTIMIZE_FOR_AD_HOC_WORKLOADS = ON; --here
+ALTER DATABASE SCOPED CONFIGURATION SET OPTIMIZE_FOR_AD_HOC_WORKLOADS = ON;
 ```
+
 ### accelerated database recovery (ADR)
-- always ON in Azure SQL DB (can't disable)
-- constant recovery time, instant rollback, aggressive log truncation
-- row versions in **persistent version store (PVS)** inside the database (not tempdb) -> uses DB storage
-- write-heavy -> more page splits/log -> keep transactions short, fewer aborts
+- always ON in Azure SQL DB (can't turn off)
+- keeps row versions so recovery and rollback don't need to replay a long log -> constant recovery time, instant rollback even of huge transactions, log can be truncated aggressively
+- versions stored in the **persistent version store (PVS)** inside the database (not tempdb) -> uses database storage
+- write-heavy workloads -> more version data; keep transactions short and avoid many aborted transactions so PVS cleanup keeps up
 ```
-SELECT persistent_version_store_size_kb  -- off-row versions only
-FROM sys.dm_tran_persistent_version_store_stats; --here
+SELECT persistent_version_store_size_kb     -- grows if a long transaction prevents cleanup
+FROM sys.dm_tran_persistent_version_store_stats;
 ```
 
 # Module 3
+## why isolation levels matter
+- many users read and write the same rows at the same time. the isolation level decides what one transaction may see of another's unfinished work
+- stricter = more correct, but more locking/blocking; looser = faster, but possible wrong reads
+
 ## concurrency side effects
-| effect | what | example |
+
+| effect | what happens | example |
 | --- | --- | --- |
-| dirty read | read another transaction's UNcommitted data | discounted price later rolled back |
-| nonrepeatable read | same row read twice -> different value (other tx committed in between) | stock count changes |
-| phantom read | same query twice -> new rows appear | new orders in last hour |
-- matters most for multi-statement transactions (read -> rules -> write)
+| dirty read | read data another transaction hasn't committed yet (may be rolled back) | you show a discounted price that the other transaction then cancels |
+| nonrepeatable read | read the same row twice in one transaction, get different values | stock count changes between your check and your update |
+| phantom read | run the same query twice, new rows appear | "orders in the last hour" returns 10, then 11 |
+| lost update | two transactions read, both update, one overwrites the other | |
+
+- matters most for multi-step transactions: read -> decide -> write. a single `UPDATE` statement is safe on its own
+
+### example: oversell
+- two buyers, stock = 1. both `SELECT StockCount` (1), both decide "OK", both `UPDATE` -> stock = -1
+- READ COMMITTED doesn't stop this: the read lock is released right after reading
+- fix: make the check and the change one atomic statement, or lock the row when reading
 ```
--- oversell: both read stock = 1, both buy -> StockCount = -1
--- fix: lock the row when reading, or update conditionally
 UPDATE Products SET StockCount = StockCount - 1
-WHERE ProductID = 42 AND StockCount > 0;   --here
+WHERE ProductID = 42 AND StockCount > 0;     -- check + change in one statement
 IF @@ROWCOUNT = 0 THROW 50001, 'Out of stock', 1;
+
+-- or: SELECT ... FROM Products WITH (UPDLOCK, HOLDLOCK) WHERE ProductID = 42; inside the transaction
 ```
 
 ## [isolation levels](https://learn.microsoft.com/en-us/sql/relational-databases/sql-server-transaction-locking-and-row-versioning-guide)
-| level | concurrency | dirty | nonrepeatable | phantom | readers vs writers block? |
+- 2 approaches:
+  - **pessimistic (locking)**: readers take shared locks -> writers wait for readers and readers wait for writers
+  - **optimistic (row versioning)**: readers read the last committed VERSION of the row -> no waiting, cost is version storage
+
+| level | type | dirty | nonrepeatable | phantom | readers and writers block each other? |
 | --- | --- | --- | --- | --- | --- |
-| READ UNCOMMITTED | pessimistic | yes | yes | yes | no |
-| READ COMMITTED (SQL Server default) | pessimistic | no | yes | yes | yes |
-| REPEATABLE READ | pessimistic | no | no | yes | yes |
-| SERIALIZABLE | pessimistic (range locks) | no | no | no | yes |
-| READ COMMITTED SNAPSHOT (RCSI) | optimistic (versions) | no | yes | yes | no |
-| SNAPSHOT | optimistic (versions) | no | no | no | no (update conflicts) |
-- RCSI: statement sees data as of statement start; **default in Azure SQL DB**; no code change
-- SNAPSHOT: whole transaction sees data as of transaction start; same row updated by 2 tx -> update conflict error
+| READ UNCOMMITTED (`NOLOCK`) | locking | yes | yes | yes | no |
+| READ COMMITTED (SQL Server default) | locking | no | yes | yes | yes |
+| REPEATABLE READ | locking (holds read locks) | no | no | yes | yes |
+| SERIALIZABLE | locking (range locks) | no | no | no | yes, most |
+| READ COMMITTED SNAPSHOT (RCSI) | versioning | no | yes | yes | no |
+| SNAPSHOT | versioning | no | no | no | no (but update conflicts) |
+
+- **RCSI**: each statement sees data as committed when the STATEMENT started. default in Azure SQL DB, no code change (it changes how READ COMMITTED behaves)
+- **SNAPSHOT**: the whole transaction sees data as of when the TRANSACTION started -> a report with 5 queries gets one consistent picture. if two snapshot transactions update the same row, the second gets an update conflict error (3960) -> must retry
 ```
-ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON;  -- already ON in Azure SQL DB
-SET TRANSACTION ISOLATION LEVEL SNAPSHOT;                --here per session
+ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON;  -- already ON in Azure SQL DB, needed on SQL Server
+SET TRANSACTION ISOLATION LEVEL SNAPSHOT;                -- per session
 BEGIN TRANSACTION;
-    -- many queries, same point-in-time data
+    -- several queries, all see the same point in time
 COMMIT;
 ```
 
 ## [optimized locking](https://learn.microsoft.com/en-us/sql/relational-databases/performance/optimized-locking)
-- always ON in Azure SQL DB, works with RCSI
-- transaction ID (TID) locking -> one lock on the transaction ID instead of many row/key locks -> less lock escalation
-- lock after qualification (LAQ) -> read latest committed version without lock, check predicate, lock only qualifying rows (needs RCSI)
+- always ON in Azure SQL DB; reduces the number of locks writers hold
+- **transaction ID (TID) locking**: instead of holding a lock on every modified row until commit, the transaction holds one lock on its ID -> far less lock memory, lock escalation (row locks -> table lock) rarely happens
+- **lock after qualification (LAQ)**: an `UPDATE ... WHERE` checks the predicate on the latest committed version without locking, then locks only rows that actually qualify -> fewer blocked updates. needs RCSI
 
 ## choose isolation level
-- start with default RCSI + optimized locking
-- SNAPSHOT -> multi-query report needing the same point in time
-- SERIALIZABLE -> only when phantoms cause real errors (double-booking) -> more blocking + deadlocks
-- keep transactions short, never wait for user input/API inside a transaction
+
+| situation | level | why |
+| --- | --- | --- |
+| normal OLTP in Azure SQL | default RCSI + optimized locking | readers don't block, little locking |
+| multi-query report needing one consistent point in time | SNAPSHOT | transaction-level consistency without blocking writers |
+| phantoms cause real bugs (double-booking a seat) | SERIALIZABLE, only in that transaction | range locks stop new rows; but more blocking + deadlocks |
+| approximate counts on a busy system | READ UNCOMMITTED | rarely justified; can read rows twice or miss rows |
+
+- whatever the level: keep transactions short, never wait for user input or an external API call while a transaction is open
 
 # Module 4
 ## [execution plans](https://learn.microsoft.com/en-us/sql/relational-databases/performance/execution-plans)
+- the plan = the steps the optimizer chose to run a query (which index, which join type, in which order). reading it tells you WHY one query is slow
+
 | plan | how | shows |
 | --- | --- | --- |
-| estimated | `SET SHOWPLAN_XML ON` / Display Estimated Execution Plan | operators + estimated rows, query NOT run |
-| actual | `SET STATISTICS XML ON` / Include Actual Execution Plan | + actual rows, time, memory grants, warnings |
-- data flows right -> left (rightmost operators read tables, leftmost returns result)
-- estimated 100 vs actual 10,000 rows -> stale statistics -> `UPDATE STATISTICS`
+| estimated | `SET SHOWPLAN_XML ON` / Display Estimated Execution Plan | chosen operators + estimated row counts; query is NOT run (safe on prod) |
+| actual | `SET STATISTICS XML ON` / Include Actual Execution Plan | everything above + actual rows, time, memory grant, runtime warnings (query runs) |
+
+- read data flow right -> left: rightmost operators read tables/indexes, the leftmost returns the result; arrow thickness = row count
+- most important check: estimated vs actual rows. estimate 100, actual 10,000 -> statistics are stale/missing -> optimizer picked a plan for the wrong amount of data (wrong join type, too small memory grant -> spill) -> `UPDATE STATISTICS`
 
 ## common plan issues
+
 | sign | meaning | fix |
 | --- | --- | --- |
-| Table/Index Scan on big table | reads every row | index on filter column (scan OK for small tables) |
-| Index Seek | targeted, efficient | - |
-| estimated << actual rows | stale stats -> wrong join type, small memory grant | `UPDATE STATISTICS` |
-| Key Lookup | nonclustered index missing columns -> extra lookup per row | `INCLUDE` columns (bigger index, slower writes) |
-| thick arrows early | many rows flowing | missing filter/index |
-| green missing index text | optimizer suggestion | right-click -> Missing Index Details -> review |
+| Table / Clustered Index Scan on a big table | reads every row to find a few | index on the filter column (a scan is fine for small tables or when most rows are needed) |
+| Index Seek | goes straight to the matching rows | good |
+| estimated << actual rows | stale statistics | `UPDATE STATISTICS` |
+| Key Lookup (with nested loops) | nonclustered index found the rows but lacks some selected columns -> one extra lookup per row | add those columns with `INCLUDE` (bigger index, slower writes) |
+| thick arrows early in the flow | many rows read then filtered late | filter earlier, index |
+| green "Missing Index" text | optimizer suggestion | review before creating; it doesn't consider other queries or write cost |
 
 ## [operator](https://learn.microsoft.com/en-us/sql/relational-databases/showplan-logical-and-physical-operators-reference) warnings (yellow triangle)
-| warning | fix |
-| --- | --- |
-| missing statistics | create/update statistics |
-| excessive memory grant | update stats, filter earlier |
-| no join predicate | fix `ON` clause (Cartesian product) |
-| implicit conversion | match parameter type to column (`nvarchar` vs `varchar`) -> seek instead of scan |
-| sort/hash spill to tempdb | update stats, reduce rows before sort |
+
+| warning | meaning | fix |
+| --- | --- | --- |
+| missing statistics | optimizer guessed row counts | create/update statistics |
+| excessive memory grant | reserved much more memory than used -> other queries wait for memory | update stats, filter earlier |
+| no join predicate | Cartesian product (every row x every row) | fix the `ON` clause |
+| implicit conversion | column and parameter types differ (`varchar` column, `nvarchar` parameter) -> SQL converts every row -> scan instead of seek | match parameter type to column |
+| sort/hash spill to tempdb | memory grant too small, work written to disk | update stats, reduce rows before sorting |
 
 ## DMVs
-- plans explain ONE query; DMVs find WHICH queries to look at
+- a plan explains ONE query; dynamic management views tell you WHICH queries to look at (most CPU, most reads, running now, waiting)
 - permission: `VIEW DATABASE STATE` (Azure SQL DB), `VIEW SERVER STATE` (SQL Server)
+- `sys.dm_exec_query_stats` only covers plans still in cache -> resets on restart/eviction (Query Store keeps history)
 
 | DMV | use |
 | --- | --- |
-| `sys.dm_exec_query_stats` | aggregated stats of cached plans -> most expensive queries |
-| `sys.dm_exec_sql_text` / `sys.dm_exec_query_plan` | text / plan for a handle |
-| `sys.dm_exec_requests` | currently running: wait type, blocking session, CPU, reads |
-| `sys.dm_db_missing_index_*` | missing index suggestions + improvement estimate |
-| `sys.dm_exec_sessions` | connected sessions, host, program |
-| `sys.dm_os_waiting_tasks` | waiting tasks + resources |
+| `sys.dm_exec_query_stats` | aggregated stats per cached plan -> most expensive queries |
+| `sys.dm_exec_sql_text` / `sys.dm_exec_query_plan` | text / plan for a handle (used with CROSS APPLY) |
+| `sys.dm_exec_requests` | queries running right now: wait type, blocking session, CPU, reads |
+| `sys.dm_db_missing_index_*` | missing index suggestions + estimated benefit |
+| `sys.dm_exec_sessions` | connected sessions: host, program, login, open transactions |
+| `sys.dm_os_waiting_tasks` | tasks waiting and on which resource |
+
 ```
--- top 10 by avg CPU (times in microseconds)
+-- top 10 by average CPU (microseconds)
 SELECT TOP 10
     qs.total_worker_time / qs.execution_count AS avg_cpu_time,
     qs.execution_count,
@@ -188,8 +261,9 @@ SELECT TOP 10
         ((CASE qs.statement_end_offset WHEN -1 THEN DATALENGTH(st.text)
           ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2) + 1) AS query_text
 FROM sys.dm_exec_query_stats AS qs
-CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st  --here
+CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st      -- handle -> text
 ORDER BY avg_cpu_time DESC;
+-- SUBSTRING cuts out the one statement from a batch/procedure (offsets are in bytes, nvarchar = 2 bytes)
 
 -- running now
 SELECT r.session_id, r.status, r.wait_type, r.wait_time, r.blocking_session_id, r.cpu_time, r.logical_reads, t.text
@@ -198,36 +272,41 @@ CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
 WHERE r.session_id > 50   -- skip system sessions
 ORDER BY r.cpu_time DESC;
 
--- missing indexes
+-- missing indexes, ranked by estimated benefit
 SELECT mid.statement AS table_name, mid.equality_columns, mid.inequality_columns, mid.included_columns,
-       migs.avg_total_user_cost * migs.avg_user_impact * (migs.user_seeks + migs.user_scans) AS improvement_measure --here
+       migs.avg_total_user_cost * migs.avg_user_impact * (migs.user_seeks + migs.user_scans) AS improvement_measure
 FROM sys.dm_db_missing_index_groups AS mig
 INNER JOIN sys.dm_db_missing_index_group_stats AS migs ON migs.group_handle = mig.index_group_handle
 INNER JOIN sys.dm_db_missing_index_details AS mid ON mig.index_handle = mid.index_handle
 ORDER BY improvement_measure DESC;
 ```
-- missing index = suggestion, test read gain vs write cost first
-- workflow: DMVs find expensive query -> plan shows why (scan, stale stats, key lookup)
+- missing-index suggestions: put equality columns first, then inequality, include the rest; check for overlap with existing indexes and the write cost before creating
+- workflow: DMVs find the expensive query -> its plan shows why (scan, stale stats, key lookup, implicit conversion) -> fix -> measure again
 
 # Module 5
 ## [Query Store](https://learn.microsoft.com/en-us/sql/relational-databases/performance/monitoring-performance-by-using-the-query-store)
-- historical baseline -> diagnose regressions after deployments; ON by default in Azure SQL DB
+- the plan cache only knows "now". Query Store is a flight recorder inside the database: it keeps queries, their plans and runtime stats over time -> you can answer "what changed since yesterday?"
+- main use: plan regressions (a deploy, a stats update or a compat level change gives a query a worse plan)
+- ON by default in Azure SQL DB; survives restarts because it's stored in the database
+
 | store | keeps |
 | --- | --- |
-| plan store | all plans of a query over time |
+| plan store | every plan a query has had |
 | runtime stats store | CPU, duration, reads, rows per plan per time interval |
-| wait stats store | waits per query/plan by wait type |
+| wait stats store | what each query waited on (CPU, lock, IO, memory) |
 
 ## SSMS Query Store views
+
 | view | use |
 | --- | --- |
-| Regressed Queries | queries worse than before (after deployment) -> compare plans |
-| Top Resource Consuming Queries | daily tuning start point |
-| Queries With High Variation | parameter sensitivity / data skew |
-| Queries With Forced Plans | manage forced plans |
-| Query Wait Statistics | waits by category (CPU, Lock, Buffer IO, Memory) + queries |
+| Regressed Queries | queries slower than before -> compare old and new plan |
+| Top Resource Consuming Queries | daily tuning starting point |
+| Queries With High Variation | same query sometimes fast, sometimes slow -> parameter sensitivity / data skew |
+| Queries With Forced Plans | see and manage forced plans |
+| Query Wait Statistics | waits by category -> which queries wait on locks vs IO vs CPU |
+
 ```
--- top 10 by avg duration last hour (microseconds)
+-- top 10 by avg duration in the last hour (microseconds)
 SELECT TOP 10 qt.query_sql_text, q.query_id, p.plan_id,
        ROUND(CONVERT(FLOAT, SUM(rs.avg_duration * rs.count_executions))
              / NULLIF(SUM(rs.count_executions), 0), 2) AS avg_duration,
@@ -235,90 +314,122 @@ SELECT TOP 10 qt.query_sql_text, q.query_id, p.plan_id,
 FROM sys.query_store_query_text AS qt
 INNER JOIN sys.query_store_query AS q ON qt.query_text_id = q.query_text_id
 INNER JOIN sys.query_store_plan AS p ON q.query_id = p.query_id
-INNER JOIN sys.query_store_runtime_stats AS rs ON p.plan_id = rs.plan_id --here
+INNER JOIN sys.query_store_runtime_stats AS rs ON p.plan_id = rs.plan_id
 WHERE rs.last_execution_time > DATEADD(HOUR, -1, GETUTCDATE())
 GROUP BY qt.query_sql_text, q.query_id, p.plan_id
 ORDER BY avg_duration DESC;
+-- chain: query text -> query -> plan -> runtime stats; avg weighted by executions
 ```
 
 ## force a plan / Query Store hints
-- force plan = quick rollback while you find root cause
-- hints = change query behavior without changing app code
+- **force plan**: tell SQL to always use a known good plan for a query -> fast rollback of a regression while you find the real cause (stats, index, code)
+- **Query Store hints**: attach a query hint (`MAXDOP`, `RECOMPILE`, memory grant limits) to a query by its id -> change behavior without changing app code (useful for third-party apps)
 ```
-EXEC sp_query_store_force_plan @query_id = 42, @plan_id = 17;     --here
+EXEC sp_query_store_force_plan @query_id = 42, @plan_id = 17;
 EXEC sp_query_store_unforce_plan @query_id = 42, @plan_id = 17;
 
 EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (MAXDOP 1)';
-EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (RECOMPILE)';  -- parameter sensitivity
+EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (RECOMPILE)';   -- new plan per execution, for parameter sensitivity
 EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 10)';
 EXEC sp_query_store_clear_hints @query_id = 42;
 
-ALTER DATABASE CURRENT SET QUERY_STORE (WAIT_STATS_CAPTURE_MODE = ON); -- wait stats per query
+ALTER DATABASE CURRENT SET QUERY_STORE (WAIT_STATS_CAPTURE_MODE = ON);  -- per-query waits
 ```
+
+| problem | tool |
+| --- | --- |
+| query got a worse plan after a change | force the previous plan |
+| query is slow for some parameter values only | `RECOMPILE` hint (or PSP optimization at compat 160) |
+| query uses too many cores / too much memory | hint `MAXDOP` / `MAX_GRANT_PERCENT` |
+| can't change the app's SQL | Query Store hints |
 
 ## [Query Performance Insight](https://learn.microsoft.com/en-us/azure/azure-sql/database/query-performance-insight-use) (QPI)
-- Azure portal: database -> Intelligent Performance -> Query Performance Insight
-- default top 5 CPU queries; Custom tab: Duration/Execution count, 24h/week/month, 5/10/20 queries, Sum/Max/Min/Avg
-- query detail: CPU, duration, execution count charts
-- Database Advisor annotations (create index, parameterize) -> apply from portal
-- needs Query Store active; top 5-20 only
+- portal view built on Query Store for people who don't want to write DMV queries: database -> Intelligent Performance -> Query Performance Insight
+- default: top 5 queries by CPU; Custom tab: metric (CPU, duration, execution count), period (24 h, week, month), 5/10/20 queries, aggregation (sum/max/min/avg)
+- click a query -> CPU, duration and execution count charts + query text
+- shows Database Advisor recommendations (create index, parameterize) as annotations -> apply from the portal
+- limits: needs Query Store running; only shows top 5-20 queries
 
 ## best practices
-- capture mode `AUTO`, size-based cleanup `AUTO`
-- check Regressed Queries after deployments, stats updates, index changes
-- plan forcing = short-term -> fix root cause
-- most common problem: out of space -> silently READ_ONLY
+- capture mode `AUTO` (ignores tiny one-off queries), size-based cleanup `AUTO`
+- check Regressed Queries after deployments, statistics updates, index changes, compat level upgrades
+- forced plans are a temporary fix -> they can break later if the schema changes; fix the root cause
+- most common Query Store problem: it runs out of space and silently switches to READ_ONLY -> stops collecting, nobody notices
 ```
 SELECT actual_state_desc, desired_state_desc, current_storage_size_mb, max_storage_size_mb, readonly_reason
-FROM sys.database_query_store_options;  --here READ_ONLY vs READ_WRITE
+FROM sys.database_query_store_options;    -- actual READ_ONLY while desired READ_WRITE = problem
 
 ALTER DATABASE CURRENT SET QUERY_STORE (MAX_STORAGE_SIZE_MB = 1024);
-ALTER DATABASE CURRENT SET QUERY_STORE CLEAR;  -- or remove all data
+ALTER DATABASE CURRENT SET QUERY_STORE CLEAR;   -- or remove all collected data
 ```
 
 # Module 6
 ## blocking
-- one session holds a lock, another needs a conflicting lock -> waits until commit/rollback
-- RCSI (default in Azure SQL) -> readers don't block; writer vs writer + higher isolation still block
-- **head blocker** = top of the chain (its own `blocking_session_id` = 0)
+- normal and short-lived: one session holds a lock, another needs a conflicting lock on the same resource -> waits until the first commits or rolls back
+- problem when it's long: one long transaction can make dozens of sessions wait -> app timeouts that look like "the database is down"
+- with RCSI (Azure SQL default) readers don't block writers, so remaining blocking is mostly writer vs writer, or sessions using higher isolation
+- **head blocker** = session at the top of the chain: it blocks others but isn't blocked itself (`blocking_session_id = 0`) -> fixing it releases the whole chain
+
+```mermaid
+flowchart LR
+    S52[session 52: open transaction, blocking_session_id = 0] -->|blocks| S55[session 55 waits]
+    S52 -->|blocks| S60[session 60 waits]
+    S55 -->|blocks| S61[session 61 waits]
 ```
--- blocked sessions
+- fix session 52 -> 55, 60, 61 all continue
+
+```
+-- who is blocked and by whom
 SELECT r.session_id, r.blocking_session_id, r.wait_type, r.wait_time, r.wait_resource, t.text, r.status
 FROM sys.dm_exec_requests AS r
 CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
-WHERE r.blocking_session_id <> 0      --here
+WHERE r.blocking_session_id <> 0
 ORDER BY r.wait_time DESC;
--- 55 <- 52, 60 <- 52 -> session 52 is the head blocker -> check it in sys.dm_exec_sessions
+-- e.g. 55 blocked by 52, 60 blocked by 52 -> 52 is the head blocker
+-- 52 may be idle ("sleeping" with an open transaction) so it's not in dm_exec_requests -> look in sys.dm_exec_sessions (open_transaction_count)
 ```
 
-| scenario | fix |
+| cause of the head blocker | fix |
 | --- | --- |
 | long-running query | optimize, index, touch fewer rows |
-| sleeping session with open transaction (timeout/cancel without rollback) | `SET XACT_ABORT ON` |
-| app didn't fetch all rows | fetch to completion |
-| session rolling back (after KILL/deadlock) | wait; avoid huge batches at peak (ADR makes rollback fast) |
-| orphaned connection (client crash) | `KILL <session_id>;` |
-- resolve: find head blocker -> will it finish? -> orphaned -> `KILL` -> check plan/indexes
-- prevent: short transactions, commit quickly, `XACT_ABORT ON`, no user interaction inside transactions
+| sleeping session with open transaction (client timed out/cancelled, no rollback sent) | `SET XACT_ABORT ON` so errors/timeouts roll back the transaction |
+| app didn't fetch all result rows | fetch to completion |
+| session rolling back after KILL / deadlock | wait; avoid huge batches at peak (ADR makes rollback fast) |
+| orphaned connection (client crashed) | `KILL <session_id>;` |
+
+- resolve: find head blocker -> what is it doing, will it finish soon? -> orphaned/idle -> `KILL` -> then fix the cause (plan, indexes, app transaction handling)
+- prevent: short transactions, commit quickly, `XACT_ABORT ON`, no user interaction or API calls inside a transaction
 
 ## [deadlocks](https://learn.microsoft.com/en-us/sql/relational-databases/sql-server-deadlocks-guide)
-- circular wait: A holds row 1 wants row 2, B holds row 2 wants row 1
-- deadlock monitor checks every 5 s (down to 100 ms when frequent) -> kills cheapest victim -> error **1205**
+- blocking resolves itself when the holder finishes; a deadlock never does: A holds row 1 and wants row 2, B holds row 2 and wants row 1 -> both wait forever
+
+```mermaid
+flowchart LR
+    A[transaction A] -->|holds| R1[row 1]
+    B[transaction B] -->|holds| R2[row 2]
+    A -.wants.-> R2
+    B -.wants.-> R1
+```
+
+- the deadlock monitor checks every 5 s (more often, down to 100 ms, when deadlocks are frequent), picks a victim (the cheapest to roll back, or lower `DEADLOCK_PRIORITY`), rolls it back -> error **1205** to that client; the other transaction continues
 
 ## capture deadlocks (Extended Events)
+- to fix a deadlock you need the deadlock graph: which statements, which locks, in which order
+
 | platform | how |
 | --- | --- |
-| SQL Server / Managed Instance | `system_health` session captures by default |
-| Azure SQL Database | create database-scoped session on `sqlserver.database_xml_deadlock_report` |
+| SQL Server / Managed Instance | built-in `system_health` session already captures deadlock reports |
+| Azure SQL Database | create a database-scoped event session for `sqlserver.database_xml_deadlock_report` |
+
 ```
 CREATE EVENT SESSION [deadlocks] ON DATABASE
-ADD EVENT sqlserver.database_xml_deadlock_report   --here
-ADD TARGET package0.ring_buffer
+ADD EVENT sqlserver.database_xml_deadlock_report
+ADD TARGET package0.ring_buffer                  -- in memory; event_file to keep longer
 WITH (STARTUP_STATE = ON, MAX_MEMORY = 4 MB);
 GO
 ALTER EVENT SESSION [deadlocks] ON DATABASE STATE = START;
 GO
--- read the ring buffer
+-- read the ring buffer: one row per deadlock with its XML graph
 SELECT d.value('(/event/@timestamp)[1]', 'datetime2') AS deadlock_time,
        d.query('/event/data[@name=''xml_report'']/value/deadlock') AS deadlock_xml
 FROM (SELECT CAST(target_data AS XML) AS rb
@@ -329,16 +440,23 @@ FROM (SELECT CAST(target_data AS XML) AS rb
 CROSS APPLY rb.nodes('/RingBufferTarget/event[@name=''database_xml_deadlock_report'']') AS xevent(d)
 ORDER BY deadlock_time DESC;
 ```
-- deadlock graph: **victim-list** (killed tx), **process-list** (queries, isolation, lock modes), **resource-list** (locked resources, owners/waiters)
-- Azure portal can alert on deadlocks
+- reading the graph:
+  - **victim-list**: which transaction was killed
+  - **process-list**: each session's statement, isolation level, lock mode it wanted
+  - **resource-list**: the locked objects/keys, who owns and who waits
+- Azure portal can also alert on deadlock count
 
 ## prevent + handle deadlocks
-- same object access order (standardize via procedures)
-- short transactions
-- RCSI + optimized locking
-- indexes to narrow scans (fewer locks)
-- Query Store plan forcing if a plan change caused it
-- app: retry on 1205 with random delay (1-3 s + random)
+
+| technique | why it helps |
+| --- | --- |
+| access objects in the same order everywhere (e.g. always Orders then OrderLines) | a cycle can't form if everyone locks in the same order; procedures make it easy to standardize |
+| short transactions | locks held for less time -> less chance of overlap |
+| RCSI + optimized locking | readers take no shared locks; writers hold fewer locks |
+| indexes that narrow scans | a scan locks many rows it doesn't need |
+| Query Store plan forcing | if a new plan (e.g. scan instead of seek) started the deadlocks |
+| retry on 1205 in the app | deadlocks can't be fully prevented -> victim retries after a short random delay |
+
 ```
 DECLARE @retry int = 0;
 WHILE @retry < 3
@@ -347,39 +465,39 @@ BEGIN
         BEGIN TRANSACTION;
         -- data modifications
         COMMIT TRANSACTION;
-        BREAK;                                  -- success
+        BREAK;                                  -- success, leave the loop
     END TRY
     BEGIN CATCH
         IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
-        IF ERROR_NUMBER() = 1205 AND @retry < 2 --here deadlock victim -> retry
+        IF ERROR_NUMBER() = 1205 AND @retry < 2 -- deadlock victim -> try again
         BEGIN
             SET @retry += 1;
-            WAITFOR DELAY '00:00:01';
+            WAITFOR DELAY '00:00:01';           -- better: random 1-3 s so both don't retry together
         END
-        ELSE THROW;
+        ELSE THROW;                             -- other errors, or out of retries
     END CATCH
 END;
 ```
 
 ## note
-- lesson's MAXDOP code had no values -> `SET MAXDOP = 8`, `OPTION (MAXDOP 1)`
-- Business Critical: 1 primary + 3 secondaries, one secondary readable for free (read scale-out)
-- `ALLOW_SNAPSHOT_ISOLATION` is already ON by default in Azure SQL DB (lesson says you must enable it -> true for SQL Server)
-- lesson's oversell example doesn't actually show isolation behavior (both SELECTs before UPDATEs; under REPEATABLE READ it deadlocks) -> fix with conditional `UPDATE ... WHERE StockCount > 0` or `WITH (UPDLOCK, HOLDLOCK)` on the read
-- execution plans flow right -> left (lesson says left to right)
-- lesson's blocking query filters `blocking_session_id <> 0` so it can't show the head blocker row itself -> find ids that appear in `blocking_session_id` but aren't blocked
-- lesson's retry block had no loop ("retry logic here") -> I wrote a WHILE loop version
-- Query Store durations/CPU in microseconds
+- lesson's MAXDOP code had no values -> I used `SET MAXDOP = 8`, `OPTION (MAXDOP 1)`
+- Business Critical = 1 primary + 3 secondaries, one secondary readable for free (read scale-out)
+- `ALLOW_SNAPSHOT_ISOLATION` is already ON in Azure SQL DB (lesson says you must enable it -> true for SQL Server)
+- lesson's oversell example doesn't really show isolation behavior (both SELECTs run before both UPDATEs; under REPEATABLE READ it would deadlock) -> fix with a conditional `UPDATE` or `UPDLOCK, HOLDLOCK`
+- execution plans are read right -> left (lesson said left to right)
+- lesson's blocking query filters `blocking_session_id <> 0`, so the head blocker itself isn't in the result -> look for ids that appear as blockers but aren't blocked
+- lesson's retry block had no loop ("retry logic here") -> wrote a WHILE version
+- Query Store and `dm_exec_query_stats` times are in microseconds
 
 # Exercise
 [exercise](https://learn.microsoft.com/en-us/training/modules/optimize-database-performance/07-exercise-optimize-query-performance)
 
 # Summary
-- config: vCore vs DTU, GP / BC / Hyperscale by latency, storage, availability; provisioned vs serverless
-- isolation: consistency vs concurrency, RCSI + optimized locking default in Azure SQL DB
-- plans + DMVs: scans, estimate errors, key lookups, warnings, expensive queries, missing indexes
-- Query Store: force plans, hints without code change, QPI in portal
-- blocking/deadlocks: head blocker via `sys.dm_exec_requests`, Extended Events deadlock graph, short tx, same order, retry 1205
+- config: vCore vs DTU; GP / BC / Hyperscale by latency, size, availability; provisioned vs serverless; MAXDOP, automatic tuning, compat level
+- isolation: consistency vs concurrency; RCSI + optimized locking by default in Azure SQL DB; SNAPSHOT for consistent reports; SERIALIZABLE only when needed
+- plans + DMVs: DMVs find the query, plan explains it (scans, estimate errors, key lookups, implicit conversions)
+- Query Store: history, regressions, force plans, hints without code change; QPI in portal; watch for READ_ONLY
+- blocking: find head blocker, `XACT_ABORT ON`, short transactions; deadlocks: Extended Events graph, same access order, retry 1205
 - links
   - [vCore purchasing model](https://learn.microsoft.com/en-us/azure/azure-sql/database/service-tiers-sql-database-vcore)
   - [locking and row versioning guide](https://learn.microsoft.com/en-us/sql/relational-databases/sql-server-transaction-locking-and-row-versioning-guide)
