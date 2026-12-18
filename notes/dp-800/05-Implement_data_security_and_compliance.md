@@ -577,7 +577,7 @@ AzureDiagnostics
   - data: rows sent in the prompt leave the database
   - cost: every call is billed per token -> a loop or abuse = big bill
   - the model/deployment itself (prompts, fine-tuned model)
-- risks: data exfiltration through crafted prompts, cost spikes, someone probing the model
+- risks: data exfiltration (unauthorized transfer/ removal to external location) through crafted prompts, cost spikes, someone probing the model
 - Azure SQL / Fabric SQL call the model over HTTPS from T-SQL -> authenticate with an API key or (better) **managed identity**
 
 ## 2 identities, 2 permissions
