@@ -801,7 +801,7 @@ EXECUTE sp_set_firewall_rule
 - DDM is display only (inference via WHERE, admins see real data); RLS = filter hides, block errors
 - REVOKE undoes a grant, DENY blocks; grant to roles at schema level
 - managed identity removes passwords for apps AND for SQL calling AI; 2 hops = 2 permissions
-- audit: server audit (where) + specification (what); keep logs separate + immutable
+- audit: server audit (where) + specification (what); keep logs separate + immutable; audit -> accountability that meets compliance requirements while managing costs
 - APIs: limit rows (policy) and fields (include/exclude), allow lists for MCP, private endpoints for network
 - links
   - [Always Encrypted](https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/always-encrypted-database-engine)
