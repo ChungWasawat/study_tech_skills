@@ -252,7 +252,7 @@ flowchart LR
 - apps with one shared login (most web apps) -> the app sets the tenant on each connection with `sp_set_session_context`, the predicate reads `SESSION_CONTEXT()`
   - only the trusted app code may set it, from a verified token, never from a value the end user sent
   - use `@read_only = 1` so later code on the same connection can't change it
-- SQL Server requires CREATE FUNCTION to be in its own batch. GO is recognized by tools such as SSMS and sqlcmd
+- GO = "send everything above to the server now" (some statements must be alone in a batch)
 ```
 CREATE SCHEMA Security;
 GO
@@ -358,7 +358,7 @@ REVOKE INSERT ON dbo.Customers FROM CustomerServiceRole;    -- removes only this
 ## role-based access + schema separation
 - don't grant to individual users -> grant to [roles](https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/database-level-roles) named after job functions, then add users to roles. a person changes job = change membership, not 20 grants
 - roles can be nested (a role can be a member of another role)
-- schemas group objects by purpose (Sales, HR, api) -> one grant per role per schema
+- [schemas](https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/create-a-database-schema) group objects by purpose (Sales, HR, api) -> one grant per role per schema
 - fixed roles: `db_datareader` (read all), `db_datawriter` (write all), `db_owner` (everything) -> broad, prefer custom roles for least privilege
 ```
 CREATE ROLE DataReaders;
@@ -377,12 +377,13 @@ GRANT CONTROL ON SCHEMA::HR TO HRAdministrators;            -- CONTROL = every p
 - SQL authentication = username + password stored in the database and in the app config -> can leak, must be rotated, no MFA, no central disable when someone leaves
 - Entra ID: identities managed centrally, MFA and conditional access, disable once and access to every database stops
 - works with Azure SQL Database, Azure SQL Managed Instance, SQL Server 2022+ (Azure Arc), SQL database in Fabric
-- a server needs an Entra admin set first; then create contained users `FROM EXTERNAL PROVIDER` for users, groups, apps
+- a server needs an `Entra admin` set first; then create contained users `FROM EXTERNAL PROVIDER` for users, groups, apps
 ```
 CREATE USER [app-service-identity] FROM EXTERNAL PROVIDER;    -- managed identity (by resource name)
 CREATE USER [developer@contoso.com] FROM EXTERNAL PROVIDER;   -- person
 CREATE USER [DataAnalystsGroup] FROM EXTERNAL PROVIDER;       -- Entra group -> manage membership in Entra
 ALTER ROLE db_datareader ADD MEMBER [developer@contoso.com];
+ALTER ROLE db_datawriter ADD MEMBER [app-service-identity];
 ```
 
 ## [managed identity](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/overview)
@@ -400,22 +401,26 @@ CREATE USER [MyWebApp] FROM EXTERNAL PROVIDER;
 ALTER ROLE db_datareader ADD MEMBER [MyWebApp];
 ALTER ROLE db_datawriter ADD MEMBER [MyWebApp];
 
--- connection string, no password
+-- connection string(no password) to use managed identity authentication
 Server=tcp:myserver.database.windows.net,1433;Database=mydb;Authentication=Active Directory Managed Identity;Encrypt=True;
 -- user-assigned: also add User Id=<client id of the identity>
 ```
 
 ## secure connection strings
-- never put credentials in code or source control -> Azure Key Vault or app settings / environment variables
-- with managed identity the connection string has no secret at all
+- never put credentials in code or source control -> store them in Azure Key Vault or app settings / environment variables
+- use managed identity to eliminate credentials from connection string entirely
 - `Encrypt=True;TrustServerCertificate=False` -> encrypted connection AND the server certificate is validated (stops man-in-the-middle)
 - network: firewall rules + private endpoints (module 8)
-- if a service principal is unavoidable: secret in Key Vault + rotation; certificate auth is stronger than a client secret
+- if a service principal is unavoidable: secret in Key Vault + rotation regularly; certificate auth is stronger than a shared client secret
 
 ## view permissions
 ```
 -- what has been granted to a principal
-SELECT prin.name AS PrincipalName, perm.permission_name, perm.state_desc AS PermissionState, obj.name AS ObjectName
+SELECT
+    prin.name AS PrincipalName,
+    perm.permission_name,
+    perm.state_desc AS PermissionState,
+    obj.name AS ObjectName
 FROM sys.database_permissions perm
 INNER JOIN sys.database_principals prin ON perm.grantee_principal_id = prin.principal_id
 LEFT JOIN sys.objects obj ON perm.major_id = obj.object_id
@@ -432,6 +437,7 @@ SELECT * FROM fn_my_permissions('Sales.Orders', 'OBJECT');
 - the other features prevent access; auditing records what actually happened -> needed to investigate incidents and to prove compliance (GDPR, HIPAA, PCI DSS, SOX)
 - answers: who logged in (or failed), who changed permissions, who read or changed sensitive tables, when, from where
 - trade-off: more events = more storage, more overhead, harder to find the important rows -> capture what a regulation or investigation needs
+- Azure services: SQL Server, Azure SQL, SQL databases in Microsoft Fabric offer built-in audit capabilities without requiring application changes.
 
 ## auditing options
 
@@ -474,7 +480,7 @@ WITH (STATE = ON);
 -- 4. database-level events
 USE MyDatabase;
 GO
-CREATE DATABASE AUDIT SPECIFICATION DatabaseAuditSpec
+CREATE DATABASE AUDIT SPECIFICATION DatabaseAuditSpec --database audit = object?, databaseauditspec = name?
 FOR SERVER AUDIT SecurityAudit
 ADD (SELECT, INSERT, UPDATE, DELETE ON dbo.SensitiveData BY public),   -- BY public = everyone
 ADD (EXECUTE ON SCHEMA::dbo BY public),
@@ -489,7 +495,16 @@ WITH (STATE = ON);
 
 ## Azure SQL auditing
 - configured as a resource setting (portal, ARM/Bicep, PowerShell, CLI, Azure Policy to enforce it on all servers), not with `CREATE SERVER AUDIT`
+  - ARM,  Azure Policy offer granular control
+  - Azure SQL auditing to Log Analytics powerful query and alerting capabilities using KQL (in elastic stack) -> simplified security monitoring and compliance reporting 
 - default action groups capture logins + all completed batches
+  ```
+  T-SQL
+  -- Enable auditing to blob storage (configured in Azure portal)
+    ALTER DATABASE AUDIT SPECIFICATION AzureAuditSpec
+    ADD (SELECT, INSERT, UPDATE, DELETE ON DATABASE::MyDatabase BY public)
+    WITH (STATE = ON);
+  ```
 ```
 {
   "properties": {
@@ -515,11 +530,11 @@ WITH (STATE = ON);
 | permission changes | `DATABASE_ROLE_MEMBER_CHANGE_GROUP` | adding/removing role members |
 | permission changes | `DATABASE_PRINCIPAL_CHANGE_GROUP` | create/alter/drop users |
 | data access | `BATCH_COMPLETED_GROUP` | every batch with its text (very high volume) |
-| data access | `SELECT`/`INSERT`/`UPDATE`/`DELETE` on objects | targeted reads/changes on sensitive tables |
+| data access | `SELECT`/`INSERT`/`UPDATE`/`DELETE` on objects | targeted reads/changes tracking on sensitive tables |
 | schema changes | `SCHEMA_OBJECT_CHANGE_GROUP` | create/alter/drop of tables, views, procs |
 | schema changes | `DATABASE_OBJECT_CHANGE_GROUP` | DDL on database objects |
 
-- start focused (logins, permission changes, sensitive tables) and widen if needed
+- start focusing on logins, permission changes, sensitive tables rather than capturing everything and widen if needed
 
 | question | what to capture | why |
 | --- | --- | --- |
@@ -540,6 +555,7 @@ WHERE event_time > DATEADD(day, -7, GETUTCDATE())
 ORDER BY event_time DESC;
 ```
 ```
+--KQL
 // Azure SQL -> Log Analytics (KQL): who ran the most SELECTs in 7 days
 AzureDiagnostics
 | where Category == "SQLSecurityAuditEvents"
@@ -552,7 +568,7 @@ AzureDiagnostics
 ## retention and protection
 - keep logs SEPARATE from the audited database and from its admins -> an attacker (or a bad admin) who controls the database shouldn't be able to delete the evidence
 - immutable blob storage (WORM) + lifecycle management to move old logs to cool/archive tiers
-- retention by regulation (financial records often 7 years) -> set it, and test that you can actually retrieve old logs
+- retention by regulation (financial records often 7 years/ thai regulation: 5years?) -> set it, and test that you can actually retrieve old logs
 - alerts: failed sign-ins, permission changes outside maintenance windows, unusual volume of reads
 
 # Module 7
