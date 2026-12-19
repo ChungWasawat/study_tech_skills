@@ -7,7 +7,7 @@
 | --- | --- | --- |
 | database too small | service tier / settings | 2 |
 | sessions read/lock the same rows | isolation levels | 3 |
-| one bad query | execution plan + DMVs | 4 |
+| one bad query | execution plan + dynamic management views/ DMVs | 4 |
 | query got slower after a change | Query Store | 5 |
 | sessions wait on each other / deadlock | blocking DMVs + Extended Events | 6 |
 
@@ -45,12 +45,12 @@ flowchart LR
 
 | feature | General Purpose | Business Critical | Hyperscale |
 | --- | --- | --- | --- |
-| storage | remote premium storage, ~5-10 ms IO latency | local SSD on the compute node, ~1-2 ms | page servers + local SSD cache on compute |
+| storage | remote premium storage separating from compute, ~5-10 ms IO latency | local SSD on the compute node (same node), ~1-2 ms | independent page servers + local SSD cache on compute |
 | max data size | 4 TB | 4 TB | 128 TB |
 | IOPS per vCore | ~320 | ~4,000 | ~5,500 (cache dependent) |
-| HA | 1 node + spare; on failure compute moves and reattaches remote files | Always On AG: 1 primary + 3 secondaries, 1 readable for free | 0-4 HA replicas + named replicas |
+| HA | 1 node + spare; on failure compute moves and reattaches remote files | Always On Availability Group: 1 primary + 3 secondaries, 1 readable for free | 0-4 High Availability replicas + named replicas |
 | failover | slower (new node must start + warm cache) | fastest (synchronous replicas ready) | fast; depends on replicas |
-| best for | most workloads, budget | low latency, IO heavy, critical OLTP (~2.7x GP cost) | very large or fast-growing DBs; scale without copying data, fast backups/restores |
+| best for | most workloads, budget | low latency, IO heavy, critical OLTP (~2.7x GP cost for the same vcore) | very large or fast-growing DBs; scale without copying data, fast backups/restores |
 
 - why Hyperscale scales fast: storage is separate from compute, so adding compute or a replica doesn't copy the data
 
@@ -76,21 +76,25 @@ flowchart LR
 | highest availability | Business Critical (zone redundant) | 3 synchronous secondaries |
 
 ## database-level settings
-- after the tier, a few settings change how the engine uses those resources
+- after the tier, a few settings change how Azure SQL Database uses those resources:
+  - parallelism
+  - query optimization
+  - recovery
 
 ### MAXDOP
 - max degree of parallelism = max number of threads one query may use
 - why it matters: a single big analytic query with unlimited parallelism can take every core and starve the many small OLTP queries
-- Azure SQL DB default **8**; databases created before Sept 2020 may still have 0 (= unlimited) -> check it
-- avoid 0 in production; you can set a different value for readable secondaries (reporting) and override per query
+- Azure SQL DB default **8**; databases created before Sept 2020 may still have 0 (= unlimited)
+- avoid 0 in production because it counts unlimited parallelism; you can set a different value for readable secondaries (reporting) and override per query
 ```
-ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 8;
+ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 8;                 
 ALTER DATABASE SCOPED CONFIGURATION FOR SECONDARY SET MAXDOP = 4;   -- read replicas
 SELECT ... FROM dbo.Orders OPTION (MAXDOP 1);                       -- one query, no parallelism
 ```
 
 ### [automatic tuning](https://learn.microsoft.com/en-us/azure/azure-sql/database/automatic-tuning-overview)
-- Azure watches the workload (through Query Store) and fixes some problems itself
+- if query optimizer doesn't pick the best plan: stat -> stale, data distribution shift, slower plan than yesterday
+- Azure watches the workload (through Query Store) and fixes the problems itself
 
 | option | does | default |
 | --- | --- | --- |
@@ -106,11 +110,11 @@ SET AUTOMATIC_TUNING (FORCE_LAST_GOOD_PLAN = ON, CREATE_INDEX = ON, DROP_INDEX =
 
 ### compatibility level
 - decides which optimizer behaviors (Intelligent Query Processing features) the database uses
-- new databases get the latest (170); existing databases keep their level forever unless you change it (also a BACPAC import keeps the source level) -> migrated DBs often miss newer features
+- new databases get the latest (170); existing databases keep their level forever unless you change it (also a BACPAC-file import keeps the source level) -> migrated DBs often miss newer features
 
 | level | unlocks |
 | --- | --- |
-| 150 | batch mode on rowstore, table variable deferred compilation, scalar UDF inlining |
+| 150 | batch mode on rowstore, table variable deferred compilation, scalar user-defined function -UDF inlining |
 | 160 | parameter sensitive plan (PSP) optimization, cardinality estimation (CE) feedback |
 | 170 | optional parameter plan optimization |
 
@@ -174,11 +178,12 @@ IF @@ROWCOUNT = 0 THROW 50001, 'Out of stock', 1;
 | READ UNCOMMITTED (`NOLOCK`) | locking | yes | yes | yes | no |
 | READ COMMITTED (SQL Server default) | locking | no | yes | yes | yes |
 | REPEATABLE READ | locking (holds read locks) | no | no | yes | yes |
-| SERIALIZABLE | locking (range locks) | no | no | no | yes, most |
+| SERIALIZABLE | locking (range locks -more than just read rows, including all values in range -> more cost) | no | no | no | yes, most (higher chance of deadlock) |
 | READ COMMITTED SNAPSHOT (RCSI) | versioning | no | yes | yes | no |
 | SNAPSHOT | versioning | no | no | no | no (but update conflicts) |
 
-- **RCSI**: each statement sees data as committed when the STATEMENT started. default in Azure SQL DB, no code change (it changes how READ COMMITTED behaves)
+- **row-versioning**: it stores previous version in version store/ persistent version store because accelerated database recovery is always enabled
+- **RCSI**: each statement sees data as committed when the STATEMENT started. default in Azure SQL DB, no code change (it changes how READ COMMITTED behaves at database level)
 - **SNAPSHOT**: the whole transaction sees data as of when the TRANSACTION started -> a report with 5 queries gets one consistent picture. if two snapshot transactions update the same row, the second gets an update conflict error (3960) -> must retry
 ```
 ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON;  -- already ON in Azure SQL DB, needed on SQL Server
@@ -189,9 +194,9 @@ COMMIT;
 ```
 
 ## [optimized locking](https://learn.microsoft.com/en-us/sql/relational-databases/performance/optimized-locking)
-- always ON in Azure SQL DB; reduces the number of locks writers hold
-- **transaction ID (TID) locking**: instead of holding a lock on every modified row until commit, the transaction holds one lock on its ID -> far less lock memory, lock escalation (row locks -> table lock) rarely happens
-- **lock after qualification (LAQ)**: an `UPDATE ... WHERE` checks the predicate on the latest committed version without locking, then locks only rows that actually qualify -> fewer blocked updates. needs RCSI
+- always ON in Azure SQL DB; optimized locking + RCSI reduce the number of locks writers hold
+- **transaction ID (TID) locking**: instead of holding a lock on every modified row until commit, the transaction holds one lock on its TID, other rows need to wait to modify the same row -> far less lock memory, lock escalation (row locks -> table lock) rarely happens
+- **lock after qualification (LAQ)**: an `UPDATE ... WHERE` checks the predicate on the latest committed version without acquiring lock, then locks only rows that actually qualify and release as the row update is complete -> fewer blocked updates. needs RCSI
 
 ## choose isolation level
 
@@ -206,12 +211,12 @@ COMMIT;
 
 # Module 4
 ## [execution plans](https://learn.microsoft.com/en-us/sql/relational-databases/performance/execution-plans)
-- the plan = the steps the optimizer chose to run a query (which index, which join type, in which order). reading it tells you WHY one query is slow
+- execution plan = the steps the optimizer chose to run a query (which index, which join type, in which order). reading it tells you WHY one query is slow
 
 | plan | how | shows |
 | --- | --- | --- |
-| estimated | `SET SHOWPLAN_XML ON` / Display Estimated Execution Plan | chosen operators + estimated row counts; query is NOT run (safe on prod) |
-| actual | `SET STATISTICS XML ON` / Include Actual Execution Plan | everything above + actual rows, time, memory grant, runtime warnings (query runs) |
+| estimated | `SET SHOWPLAN_XML ON` / Display Estimated Execution Plan (in SSMS) | chosen operators + estimated row counts; query is NOT run (safe on prod) |
+| actual | `SET STATISTICS XML ON` / Include Actual Execution Plan (in SSMS) | everything above + actual rows, time, memory grant, runtime warnings (query runs) |
 
 - read data flow right -> left: rightmost operators read tables/indexes, the leftmost returns the result; arrow thickness = row count
 - most important check: estimated vs actual rows. estimate 100, actual 10,000 -> statistics are stale/missing -> optimizer picked a plan for the wrong amount of data (wrong join type, too small memory grant -> spill) -> `UPDATE STATISTICS`
