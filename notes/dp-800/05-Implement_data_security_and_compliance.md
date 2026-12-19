@@ -572,42 +572,88 @@ AzureDiagnostics
 - alerts: failed sign-ins, permission changes outside maintenance windows, unusual volume of reads
 
 # Module 7
-## why AI endpoints need security
-- when SQL calls an AI model (embeddings, chat), 3 things are at stake:
-  - data: rows sent in the prompt leave the database
-  - cost: every call is billed per token -> a loop or abuse = big bill
-  - the model/deployment itself (prompts, fine-tuned model)
-- risks: data exfiltration (unauthorized transfer/ removal to external location) through crafted prompts, cost spikes, someone probing the model
-- Azure SQL / Fabric SQL call the model over HTTPS from T-SQL -> authenticate with an API key or (better) **managed identity**
+- Learn unit: [Configure secure access to AI services](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/7-secure-model-endpoints)
 
-## 2 identities, 2 permissions
-- the user/app never talks to the model directly:
-  - app identity -> SQL: needs `EXECUTE` on the procedure that calls AI
-  - SQL server's identity -> Azure OpenAI: needs an Azure RBAC role on the AI resource
-- troubleshooting: SQL login works but the call returns HTTP 401/403 -> the SECOND hop is missing (server identity not assigned the role, or wrong credential)
-
-## Managed Identity for AI services
-1. enable the system-assigned managed identity on the SQL logical server (portal / CLI)
-2. give that identity an RBAC role on the AI resource, e.g. **Cognitive Services OpenAI User** (call models) or Cognitive Services User
-3. create a database scoped credential with `IDENTITY = 'Managed Identity'` -> SQL requests a token for the AI resource at call time, no key stored
+```mermaid
+flowchart LR
+    APP[app] -->|"1. EXECUTE procedure (needs role)"| SQL[Azure SQL]
+    SQL -->|"2. managed identity token (needs RBAC role)"| AI[Azure OpenAI / Azure ML]
+    SQL -.->|"3. log every call"| LOG[(AIEndpointLog)]
 ```
-# PowerShell: role assignment for the SQL server's identity
+
+## Understand model endpoint security concerns
+- model endpoints risks:
+  - process sensitive data
+  - cost money per call
+  - may expose intellectual property (fine-tuned models)
+  - example
+      - someone gains unauthorised access:
+        - data exfiltration through crafted prompts pull data out
+        - cost from excessive API calls run up the bill
+        - IP theft -> probing a proprietary model's behavior
+- protection = authentication + authorization + monitoring
+- Azure SQL / Fabric SQL call AI services from stored procedures or functions over HTTP -> authenticate with an API key or **Managed Identity**
+
+## Configure Managed Identity for AI services
+- Managed Identity -> no API key stored in the database or app code; Azure manages the credential
+- 3 steps:
+
+| step | where | what |
+| --- | --- | --- |
+| 1 | Azure portal / CLI | enable the system-assigned managed identity on the Azure SQL server |
+| 2 | Azure RBAC | give that identity a role on the Azure OpenAI resource |
+| 3 | T-SQL | create a database scoped credential that uses Managed Identity |
+
+- step 1: verify the identity exists
+```
+-- The managed identity is enabled in Azure portal or via Azure CLI
+-- Verify the identity exists
+SELECT * FROM sys.dm_external_provider_certificate_store;
+```
+> alternative: check the identity in the portal instead: SQL server -> Security -> Identity. source: [managed identity in Azure SQL](https://learn.microsoft.com/en-us/azure/azure-sql/database/authentication-azure-ad-user-assigned-managed-identity)
+
+- step 2: assign the role
+```
+# Get the managed identity principal ID from Azure SQL
 $sqlIdentity = (Get-AzSqlServer -ServerName myserver -ResourceGroupName myrg).Identity.PrincipalId
+
+# Assign Cognitive Services User role on the Azure OpenAI resource
 New-AzRoleAssignment -ObjectId $sqlIdentity `
-    -RoleDefinitionName "Cognitive Services OpenAI User" `
+    -RoleDefinitionName "Cognitive Services User" `
     -Scope "/subscriptions/{sub-id}/resourceGroups/{rg}/providers/Microsoft.CognitiveServices/accounts/{aoai-name}"
 ```
-```
--- credential name = endpoint URL (sp_invoke_external_rest_endpoint matches it by URL)
-CREATE DATABASE SCOPED CREDENTIAL [https://myopenai.openai.azure.com]
-WITH IDENTITY = 'Managed Identity',
-SECRET = '{"resourceid": "https://cognitiveservices.azure.com"}';   -- token audience, not a key
-```
+> Extra: for calling Azure OpenAI models, the role usually used is **Cognitive Services OpenAI User**, which is narrower than Cognitive Services User. source: [Azure OpenAI RBAC](https://learn.microsoft.com/en-us/azure/ai-services/openai/how-to/role-based-access-control)
 
-## call the endpoint: [`sp_invoke_external_rest_endpoint`](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-invoke-external-rest-endpoint-transact-sql)
-- system procedure that sends an HTTPS request from T-SQL and returns the response as JSON
-- response = envelope: `$.response.status.http.code` + the API body under `$.result`
-- wrap the call in your own procedure -> grant `EXECUTE` on it to a role instead of letting everyone call endpoints directly (controls cost + which data is sent)
+- step 3: [database-scope credential](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-database-scoped-credential-transact-sql) -> tells SQL to get a token for the Cognitive Services scope 
+```
+CREATE DATABASE SCOPED CREDENTIAL AzureOpenAICredential
+WITH IDENTITY = 'Managed Identity',
+SECRET = '{"resourceId": "https://cognitiveservices.azure.com/"}';
+```
+- `SECRET` here is not a password -> it says which Azure resource to request a token for
+
+## Implement secure endpoint calls
+- use external REST endpoint invocation to call AI services with `sp_invoke_external_rest_endpoint`
+- the pattern has 3 parts:
+
+| part | why |
+| --- | --- |
+| external data source | points to the AI endpoint + credential |
+| stored procedure | the only way users reach the endpoint |
+| role with `EXECUTE` | only chosen users can call it -> cost + sensitive data control |
+
+- part 1: external data source
+```
+CREATE EXTERNAL DATA SOURCE AzureOpenAI
+WITH (
+    TYPE = REST,
+    LOCATION = 'https://myopenai.openai.azure.com',
+    CREDENTIAL = AzureOpenAICredential
+);
+```
+> extra: `sp_invoke_external_rest_endpoint` doesn't use an external data source. It takes the URL and a credential directly, and the procedure below never references `AzureOpenAI`. source: [sp_invoke_external_rest_endpoint](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-invoke-external-rest-endpoint-transact-sql)
+
+- part 2: the procedure
 ```
 CREATE PROCEDURE dbo.GetEmbedding
     @InputText nvarchar(max),
@@ -621,87 +667,200 @@ BEGIN
         @url = 'https://myopenai.openai.azure.com/openai/deployments/text-embedding/embeddings?api-version=2024-02-01',
         @method = 'POST',
         @payload = @payload,
-        @credential = [https://myopenai.openai.azure.com],
+        @credential = AzureOpenAICredential,
         @response = @response OUTPUT;
 
-    -- embedding is an ARRAY -> JSON_QUERY (JSON_VALUE returns only scalars, gives NULL here)
-    SET @Embedding = JSON_QUERY(@response, '$.result.data[0].embedding');
+    SET @Embedding = JSON_VALUE(@response, '$.data[0].embedding');
 END;
+```
+> extra, 2 fixes. source: [sp_invoke_external_rest_endpoint](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-invoke-external-rest-endpoint-transact-sql), [JSON_VALUE](https://learn.microsoft.com/en-us/sql/t-sql/functions/json-value-transact-sql)
+> - the credential name must match the URL being called -> name it `[https://myopenai.openai.azure.com]`
+> - the API body is wrapped under `$.result`, and the embedding is an array. `JSON_VALUE` only returns scalars, so an array gives NULL (lax mode) or an error (strict mode)
+```
+-- fixed lines
+CREATE DATABASE SCOPED CREDENTIAL [https://myopenai.openai.azure.com]
+WITH IDENTITY = 'Managed Identity', SECRET = '{"resourceid": "https://cognitiveservices.azure.com"}';
+...
+        @credential = [https://myopenai.openai.azure.com],
+...
+    SET @Embedding = JSON_QUERY(@response, '$.result.data[0].embedding');
+```
 
--- only this role can trigger AI calls
+- part 3: role 
+```
+-- Create a role for AI feature access
 CREATE ROLE AIFeatureUsers;
 GRANT EXECUTE ON dbo.GetEmbedding TO AIFeatureUsers;
+
+-- Add specific users to the role
 ALTER ROLE AIFeatureUsers ADD MEMBER [app-service-identity];
 ```
-- Azure Machine Learning endpoints: same pattern, credential with resourceid `https://ml.azure.com/`; batch inference -> storage access also through managed identity
-- send only the fields the model needs -> don't put whole customer rows in prompts
+- important: limit which database users can invoke AI endpoints -> calls cost money + can process sensitive data
 
-## monitor AI calls
-- log every call: who called, which endpoint, input size, real HTTP status, duration -> detect abuse, cost spikes, failing credentials
-- alert on spikes or on principals that shouldn't call at all (compromised credential or app bug in a loop)
+## Secure Azure Machine Learning endpoints
+- same pattern as Azure OpenAI: Managed Identity access + credential
+
+| endpoint type | how it's secured |
+| --- | --- |
+| real-time inference | credential + external data source (code below) |
+| batch inference | data goes to storage to trigger a pipeline to run -> secure that storage with Managed Identity |
+
+```
+CREATE DATABASE SCOPED CREDENTIAL AMLCredential
+WITH IDENTITY = 'Managed Identity',
+SECRET = '{"resourceId": "https://ml.azure.com/"}';
+
+CREATE EXTERNAL DATA SOURCE AMLEndpoint
+WITH (
+    TYPE = REST,
+    LOCATION = 'https://myworkspace.region.inference.ml.azure.com',
+    CREDENTIAL = AMLCredential
+);
+```
+
+## Implement endpoint monitoring
+- monitor usage -> detect anomalies + keep cost under control
+- 3 steps: logging table -> procedures write a row per call -> query for heavy callers
+- step 1: logging table (lesson code)
 ```
 CREATE TABLE dbo.AIEndpointLog (
     LogID int IDENTITY PRIMARY KEY,
     CallTimestamp datetime2 DEFAULT SYSUTCDATETIME(),
-    CallerPrincipal nvarchar(128) DEFAULT ORIGINAL_LOGIN(),  -- login that opened the connection
+    CallerPrincipal nvarchar(128) DEFAULT ORIGINAL_LOGIN(),
     EndpointName nvarchar(256),
     InputLength int,
-    ResponseStatus int,          -- read from $.response.status.http.code, don't hardcode
+    ResponseStatus int,
     DurationMs int
 );
+```
+- `DEFAULT` columns fill themselves: time of the call + who is logged in
 
--- callers with > 100 calls in the last hour
+- step 2: procedure that logs each call (lesson code)
+```
+CREATE PROCEDURE dbo.GetEmbeddingWithLogging
+    @InputText nvarchar(max),
+    @Embedding nvarchar(max) OUTPUT
+AS
+BEGIN
+    DECLARE @StartTime datetime2 = SYSUTCDATETIME();
+    DECLARE @response nvarchar(max);
+    DECLARE @status int;
+
+    -- Make the AI call
+    EXEC sp_invoke_external_rest_endpoint
+        @url = 'https://myopenai.openai.azure.com/openai/deployments/text-embedding/embeddings?api-version=2024-02-01',
+        @method = 'POST',
+        @payload = JSON_OBJECT('input': @InputText),
+        @credential = AzureOpenAICredential,
+        @response = @response OUTPUT;
+
+    -- Log the call
+    INSERT INTO dbo.AIEndpointLog (EndpointName, InputLength, ResponseStatus, DurationMs)
+    VALUES ('text-embedding', LEN(@InputText), 200, DATEDIFF(millisecond, @StartTime, SYSUTCDATETIME()));
+
+    SET @Embedding = JSON_VALUE(@response, '$.data[0].embedding');
+END;
+```
+> extra, fixes. source: [EXECUTE](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/execute-transact-sql), [sp_invoke_external_rest_endpoint](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-invoke-external-rest-endpoint-transact-sql)
+> - `@payload = JSON_OBJECT(...)` doesn't compile -> EXEC parameters must be a value or a variable, not a function call
+> - status is hardcoded `200` -> failed calls are logged as successes; read the real code from the response
+> - same credential name and `JSON_QUERY` fixes as above
+```
+-- fixed lines
+    DECLARE @payload nvarchar(max) = JSON_OBJECT('input': @InputText);
+    EXEC sp_invoke_external_rest_endpoint ..., @payload = @payload, @credential = [https://myopenai.openai.azure.com], ...;
+    SET @status = JSON_VALUE(@response, '$.response.status.http.code');
+    INSERT INTO dbo.AIEndpointLog (EndpointName, InputLength, ResponseStatus, DurationMs)
+    VALUES ('text-embedding', LEN(@InputText), @status, DATEDIFF(millisecond, @StartTime, SYSUTCDATETIME()));
+    SET @Embedding = JSON_QUERY(@response, '$.result.data[0].embedding');
+```
+
+- step 3: find heavy callers 
+```
+-- Find users making excessive AI calls
 SELECT CallerPrincipal, COUNT(*) AS CallCount, AVG(DurationMs) AS AvgDuration
 FROM dbo.AIEndpointLog
 WHERE CallTimestamp > DATEADD(hour, -1, SYSUTCDATETIME())
 GROUP BY CallerPrincipal
-HAVING COUNT(*) > 100;
+HAVING COUNT(*) > 100
+ORDER BY CallCount DESC;
 ```
+- tip: alert on call spikes or calls from unexpected principals -> could mean compromised credentials or an app bug
 
-## Fabric
-- no credentials to manage: access comes from workspace roles + the capacity
-- Contributor or higher can use AI features (AI skills / data agents, Copilot) -> assign roles carefully
-- monitor capacity metrics + activity logs for AI usage
+## [Secure AI features](https://learn.microsoft.com/en-us/fabric/data-science/ai-services/ai-services-overview) in Microsoft Fabric
+- Fabric doesn't use database scoped credentials + Managed Identity (Azure SQL) for this -> workspace roles + capacity-based access (at workspace level)
+
+| setting | effect |
+| --- | --- |
+| workspace role Contributor or higher | can use AI features (AI skills, Copilot) |
+| capacity metrics + activity logs | monitor AI usage |
+| Fabric data protection features | control which data AI features can access |
 
 # Module 8
-## data API endpoint types
-- apps and AI agents increasingly reach the database through APIs instead of SQL connections -> the API becomes the security boundary
-- read-only access can still leak (cost price, other customers' orders) -> limit both rows AND fields
+- Learn unit: [Secure GraphQL, REST, and MCP endpoints](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/8-secure-graphql-rest-mcp-endpoints)
 
-| endpoint | example risk | main controls |
+```mermaid
+flowchart LR
+    G[GraphQL] --> AUTH[authentication + authorization / event hubs]
+    R[REST] --> AUTH
+    M[MCP / AI agent] --> AUTH
+    AUTH --> NET[network: Private Link / firewall] --> DB[(Azure SQL)]
+```
+
+## Understand endpoint types and risks
+
+| endpoint | risk | security focus |
 | --- | --- | --- |
-| GraphQL | client asks for any field it can discover (`CostPrice`), deeply nested heavy queries | introspection off, entity/field permissions, depth limits |
-| REST | client changes the order ID in the URL to someone else's | authentication, per-request ownership check, input validation |
-| MCP | AI agent asks for "all customer data" or is prompt-injected into running something | read-only, allow list of tools/tables, row limits, logging |
+| GraphQL | clients build flexible, complex queries -> unintended data, heavy resource use | introspection, entity/field permissions, query limits |
+| REST | structured, well-known patterns | authentication, per-endpoint authorization, input validation |
+| MCP | AI agents may try operations humans wouldn't; prompt injection | read-only, deny lists, row limits, logging, validation |
 
-## secure GraphQL ([Data API builder](https://learn.microsoft.com/en-us/azure/data-api-builder/overview))
-- Data API builder (DAB) generates REST + GraphQL endpoints from a JSON config -> security is declared in that config
-- introspection lets clients list every type and field -> disable in production so the schema isn't advertised
-- permissions per role per entity; `fields.include/exclude` -> excluded fields can't be read even by authenticated users
-- authentication: DAB validates JWTs from Entra ID (`audience` = your API, `issuer` = your tenant); the role comes from the token
+## Secure GraphQL endpoints
+- GraphQL on Azure SQL / Fabric SQL comes from [Data API builder -DAB](https://learn.microsoft.com/en-us/azure/data-api-builder/overview) or Fabric's GraphQL API
+- 3 controls: authentication, authorization, query controls
+- control 1: disable introspection (reveal types, fields, relationships) in production + authentication 
 ```
 {
   "runtime": {
     "rest": { "enabled": false },
-    "graphql": { "enabled": true, "path": "/graphql", "allow-introspection": false },
-    "host": {
-      "authentication": {
-        "provider": "AzureAD",
-        "jwt": {
-          "audience": "api://my-graphql-api",
-          "issuer": "https://login.microsoftonline.com/{tenant-id}/v2.0"
-        }
-      }
+    "graphql": {
+      "enabled": true,
+      "path": "/graphql",
+      "allow-introspection": false --prevent attackers can't discover your schema structure
     }
   },
+  "authentication": {
+    "provider": "AzureAD",
+    "jwt": {
+      "audience": "api://my-graphql-api",
+      "issuer": "https://login.microsoftonline.com/{tenant-id}/v2.0"
+    }
+  }
+}
+```
+> extra: in a real DAB config, `authentication` sits under `runtime.host` (`"runtime": { "host": { "authentication": {...} } }`), not at the top level. source: [DAB configuration reference](https://learn.microsoft.com/en-us/azure/data-api-builder/reference-configuration)
+
+- control 2: entity-level permissions -> which role can do what, and which fields
+```
+{
   "entities": {
+    "Customer": {
+      "source": "dbo.Customers",
+      "permissions": [
+        { "role": "authenticated", "actions": ["read"] },
+        { "role": "admin", "actions": ["*"] }
+      ]
+    },
     "Order": {
       "source": "dbo.Orders",
       "permissions": [
         {
           "role": "authenticated",
-          "actions": [ { "action": "read",
-            "fields": { "include": ["OrderID", "OrderDate", "Status"], "exclude": ["InternalNotes", "CostPrice"] } } ]
+          "actions": ["read"],
+          "fields": {
+            "include": ["OrderID", "OrderDate", "Status"],
+            "exclude": ["InternalNotes", "CostPrice"] --sensitive columns
+          }
         }
       ]
     }
@@ -709,52 +868,90 @@ HAVING COUNT(*) > 100;
 }
 ```
 
-## secure REST
-- each role gets actions: `create`, `read`, `update`, `delete`, `*`
-- **database policy** = row filter written in OData style, DAB adds it to the WHERE clause -> e.g. anonymous users only see public products
-- example (public catalog): all products -> row rule `IsPublic = true` -> field rule Name + Price only -> `CostPrice` never leaves the API
+| role | Customer | Order |
+| --- | --- | --- |
+| authenticated | read | read, only OrderID / OrderDate / Status |
+| admin | everything | (no rule -> no access) |
+
+- `InternalNotes`, `CostPrice` excluded -> even signed-in users can't read them
+- tip: limit query depth/complexity -> stops denial-of-service queries; DAB has built-in protection
+
+## Secure REST endpoints
+- DAB or custom REST endpoints need authentication + per-endpoint authorization
+- option 1: DAB permissions + database policy 
 ```
-"Product": {
-  "source": "dbo.Products",
-  "rest": { "enabled": true, "path": "/products" },
-  "permissions": [
-    { "role": "anonymous",
-      "actions": [ { "action": "read", "policy": { "database": "@item.IsPublic eq true" } } ] },
-    { "role": "inventory-manager", "actions": ["create", "read", "update"] },
-    { "role": "admin", "actions": ["*"] }
-  ]
+{
+  "entities": {
+    "Product": {
+      "source": "dbo.Products",
+      "rest": { "enabled": true, "path": "/products" },
+      "permissions": [
+        {
+          "role": "anonymous",
+          "actions": [
+            { "action": "read", "policy": { "database": "@item.IsPublic eq true" } }
+          ]
+        },
+        { "role": "inventory-manager", "actions": ["create", "read", "update"] },
+        { "role": "admin", "actions": ["*"] }
+      ]
+    }
+  }
 }
 ```
-- custom endpoints on stored procedures -> put the ownership check inside the procedure, so it's enforced however it's called
+
+| role | can do | rows |
+| --- | --- | --- |
+| anonymous | read | only `IsPublic = true` (database policy = row filter) |
+| inventory-manager | create, read, update | all |
+| admin | everything | all |
+
+- option 2: custom endpoint on a stored procedure -> security check inside the database 
 ```
 CREATE PROCEDURE api.GetCustomerOrders
     @CustomerID int
 AS
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM dbo.CustomerAccess
-                   WHERE CustomerID = @CustomerID AND UserPrincipal = ORIGINAL_LOGIN())
+    -- Verify the caller has access to this customer
+    IF NOT EXISTS (
+        SELECT 1 FROM dbo.CustomerAccess
+        WHERE CustomerID = @CustomerID
+        AND UserPrincipal = ORIGINAL_LOGIN()
+    )
+    BEGIN
         THROW 50401, 'Unauthorized access to customer data', 1;
+        RETURN;
+    END
 
-    SELECT OrderID, OrderDate, TotalAmount FROM dbo.Orders WHERE CustomerID = @CustomerID;
+    SELECT OrderID, OrderDate, TotalAmount
+    FROM dbo.Orders
+    WHERE CustomerID = @CustomerID;
 END;
 ```
-- careful: behind DAB every request uses DAB's own connection identity -> `ORIGINAL_LOGIN()` is DAB, not the end user. pass the verified user claim (DAB can put claims into `SESSION_CONTEXT`) and check that instead
+- no row in `CustomerAccess` for this login + customer -> error, otherwise return the orders
+> extra): behind DAB every call uses DAB's own connection, so `ORIGINAL_LOGIN()` is DAB's identity, not the end user. Pass the user's claims with `set-session-context` and check `SESSION_CONTEXT()` instead. source: [DAB row-level security / session context](https://learn.microsoft.com/en-us/azure/data-api-builder/concept/security/row-level-security)
 
-## secure MCP
-- MCP (Model Context Protocol) lets AI agents call tools such as "query the database" -> the agent's queries are generated, not written by a developer, so treat them as untrusted
-- controls:
-  - read-only when writes aren't needed
-  - **allow list** of tables/operations (only what's permitted works), not a block list (easy to bypass, and blocks harmless words)
-  - deny credential/config tables explicitly
-  - cap rows returned -> limits how much can leak in one call
-  - log every operation
-  - prefer specific tools ("get order status by id") over a generic "run any SQL" tool
+## Secure MCP endpoints
+- extra care: AI systems may pass along untrusted user input
+- limit what MCP can do:
+
+| control | why |
+| --- | --- |
+| read-only when writes aren't needed | an agent can't change data |
+| explicitly deny tables with credentials/config | never exposed |
+| limit result size | stops exfiltration through huge queries |
+| log all MCP operations | security monitoring |
+
+- config example
 ```
 {
   "mcpServers": {
     "sqlDatabase": {
       "transport": "stdio",
-      "authentication": { "type": "azure-identity", "scope": "https://database.windows.net/.default" },
+      "authentication": {
+        "type": "azure-identity",
+        "scope": "https://database.windows.net/.default"
+      },
       "security": {
         "allowedOperations": ["read"],
         "deniedTables": ["dbo.Passwords", "dbo.APIKeys"],
@@ -765,32 +962,61 @@ END;
 }
 ```
 
-## network security
-- a second layer in case app-level security is bypassed
-- server firewall: turn off public access or allow only specific public IPs
-- virtual network rules / **Private Link (private endpoint)**: the database gets a private IP inside your VNet, traffic stays on the Microsoft network; DNS must resolve the server name to that private IP
-- App Service hosting the API -> VNet integration to reach the private endpoint
-- Fabric: managed private endpoints
-- network path doesn't replace permissions -> SQL permissions and RLS still apply on a private connection
+- prompt injection defense: validate AI-generated queries
 ```
--- run in master: server-level rule for PUBLIC IPs
+CREATE PROCEDURE mcp.ExecuteQuery
+    @QueryDescription nvarchar(max),
+    @GeneratedQuery nvarchar(max) OUTPUT
+AS
+BEGIN
+    -- Validate the generated query doesn't access restricted objects
+    IF @GeneratedQuery LIKE '%sys.%' OR @GeneratedQuery LIKE '%INFORMATION_SCHEMA%'
+    BEGIN
+        THROW 50403, 'Access to system objects not permitted', 1;
+        RETURN;
+    END
+
+    -- Ensure query is read-only
+    IF @GeneratedQuery LIKE '%INSERT%' OR @GeneratedQuery LIKE '%UPDATE%'
+       OR @GeneratedQuery LIKE '%DELETE%' OR @GeneratedQuery LIKE '%DROP%'
+    BEGIN
+        THROW 50403, 'Write operations not permitted', 1;
+        RETURN;
+    END
+
+    -- Execute the validated query
+    EXEC sp_executesql @GeneratedQuery;
+END;
+```
+- important: never trust AI-generated queries -> use **allow lists** of permitted tables/operations, not attempts to block bad patterns
+> extra: the example above is itself a block list. It's easy to bypass (for example `EXEC('DEL'+'ETE ...')`), and it blocks harmless queries (a column named `LastUpdated` matches `%UPDATE%`). The safer approach is a login with only `SELECT` on allowed tables. source: lesson's own Important note + [principle of least privilege](https://learn.microsoft.com/en-us/sql/relational-databases/security/securing-sql-server)
+
+## Implement network security
+- whatever the endpoint type, protect the network layer -> defense in depth: unauthorized networks can't reach the database even if app security is bypassed
+- keep traffic on the Microsoft network with [Private Link](https://learn.microsoft.com/en-us/azure/azure-sql/database/private-endpoint-overview) or service endpoints:
+
+| where | do |
+| --- | --- |
+| App Service hosting the API | configure virtual network integration |
+| Azure SQL Database | use private endpoints |
+| Microsoft Fabric | enable managed private endpoints |
+
+- firewall rules
+```
+-- Azure SQL: Configure firewall rules
+-- Deny all public access, allow only specific IPs or virtual networks
 EXECUTE sp_set_firewall_rule
     @name = 'AllowAppService',
-    @start_ip_address = '203.0.113.1',
-    @end_ip_address = '203.0.113.255';
+    @start_ip_address = '10.0.0.1',
+    @end_ip_address = '10.0.0.255';
 ```
+> extra: `10.0.0.x` are private addresses. IP firewall rules are for public source IPs. Traffic from a VNet subnet uses VNet rules (service endpoints), and private endpoints give the server a private IP in your VNet. source: [Azure SQL network access](https://learn.microsoft.com/en-us/azure/azure-sql/database/network-access-controls-overview)
 
 ## note
 - lesson's Azure SQL TDE text mixed in SQL Server: Azure uses a service-managed key by default or a customer-managed key in Key Vault; "certificate in master" is the SQL Server setup
-- lesson only adds `AFTER INSERT/UPDATE` block predicates. fine with a filter predicate present, because filtered rows can't be updated/deleted anyway; without a filter you'd also need `BEFORE UPDATE/DELETE`
 - `DATABASE_PRINCIPAL_ID()` returns the database user id -> lesson's sales rep / hierarchy examples only work if those columns store database user ids
-- lesson's AI example read the embedding with `JSON_VALUE` -> returns NULL for arrays, changed to `JSON_QUERY`; body sits under `$.result`
-- lesson's logging procedure passed `@payload = JSON_OBJECT(...)` straight into EXEC -> EXEC parameters can't be expressions, use a variable; it also hardcoded status 200 -> read the real status
-- DAB: `authentication` belongs under `runtime.host`
-- lesson's MCP `mcp.ExecuteQuery` used a `LIKE '%UPDATE%'` block list -> bypassable and blocks harmless columns like `LastUpdated`; contradicts its own allow-list advice, left out
-- lesson's firewall example used `10.0.0.x` (private) addresses -> IP firewall rules are for public IPs; VNet traffic uses VNet rules or private endpoints
-- `DATABASE_PERMISSION_CHANGE_GROUP` was in the lesson's SERVER audit spec -> it's database-level, belongs in the database audit spec
-- the RLS role/tenant examples assume `SESSION_CONTEXT` is set by trusted code; lesson didn't mention `@read_only = 1` (my addition)
+- `DATABASE_PERMISSION_CHANGE_GROUP` is valid in BOTH server and database audit specifications: in a server spec it covers permission changes in every database on the server, in a database spec only that database -> choose by scope (I said it was database-only before, that was wrong)
+- `SESSION_CONTEXT`-based RLS only works if trusted app code sets the value from a verified sign-in. `@read_only = 1` stops later changes on the same logical connection, but it does NOT check that the first value was correct (my addition, lesson didn't mention it)
 
 # Exercise
 [exercise](https://learn.microsoft.com/en-us/training/modules/implement-data-security-compliance/9-exercise-implement-security-features)
@@ -801,7 +1027,7 @@ EXECUTE sp_set_firewall_rule
 - DDM is display only (inference via WHERE, admins see real data); RLS = filter hides, block errors
 - REVOKE undoes a grant, DENY blocks; grant to roles at schema level
 - managed identity removes passwords for apps AND for SQL calling AI; 2 hops = 2 permissions
-- audit: server audit (where) + specification (what); keep logs separate + immutable; audit -> accountability that meets compliance requirements while managing costs
+- audit: server audit (where) + specification (what); keep logs separate + immutable
 - APIs: limit rows (policy) and fields (include/exclude), allow lists for MCP, private endpoints for network
 - links
   - [Always Encrypted](https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/always-encrypted-database-engine)
