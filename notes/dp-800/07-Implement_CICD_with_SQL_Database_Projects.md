@@ -26,50 +26,100 @@ flowchart LR
 - [ ] testing strategy: unit + integration tests
 
 # Module 2
+## lesson flow
+
+```mermaid
+flowchart LR
+    A[".sqlproj + .sql files<br/>(the project)"] -->|dotnet build| B[".dacpac<br/>(desired schema)"]
+    B -->|Script / DeployReport| C["preview<br/>.sql / .xml"]
+    B -->|Publish| D[("database")]
+    D -.->|Extract| E[".dacpac (default)<br/>.sql files or SQL project"]
+    E -.->|start a project| A
+    D -.->|DriftReport<br/>registered DB only| F["drift .xml"]
+```
+
+| step | you run | you get |
+| --- | --- | --- |
+| 1 setup | install .NET SDK, templates, SqlPackage | tools ready |
+| 2 create | `dotnet new sqlproj` | project (`.sqlproj`) |
+| 3 add objects | write `CREATE` files | `.sql` files = desired schema |
+| 4 build | `dotnet build` | `.dacpac` (checked schema) |
+| 5 preview | `Script` or `DeployReport` | `.sql` or `.xml`, database unchanged |
+| 6 publish | `Publish` | schema changes applied according to publish settings |
+
 ## [SQL database projects](https://learn.microsoft.com/en-us/sql/tools/sql-database-projects/sql-database-projects)
-- the database stored as files: each table, view, procedure, function = one `.sql` file containing its `CREATE` statement
-- **declarative**: the files describe the desired END STATE ("Customers has these 5 columns"). at deploy time the tool compares that with the real database and generates the `ALTER`s itself
-- vs **migration scripts** (imperative): you write each change step (`ALTER TABLE ADD ...`) and run them in order -> you must track which scripts each database already got
+- problem: manual changes on each database -> dev, test, prod drift apart
+- a database project = database schema stored as files, typically one `.sql` file per object with its `CREATE`
+- **declarative**: files describe the END STATE. the tool compares it with the target and generates the required changes
+- **migration scripts** (imperative): you write the changes step by step and track which scripts each database ran
 
 | | declarative (database project) | migration scripts |
 | --- | --- | --- |
-| you write | final `CREATE` of each object | each `ALTER` step |
-| review a change | diff of one object file | read a new script |
-| deploy to a DB in unknown state | works, diff is computed | risky, depends on which scripts already ran |
-| complex data moves (split a column) | need pre/post-deployment scripts | natural, you write the steps |
+| you write | final definition of each object | each change step |
+| review a change | diff of an object file | read a new script |
+| deploy to a DB in unknown state | diff is computed, but can still fail (data loss block, conflicts) | depends on migration history |
+| complex data moves (split a column) | may need pre/post-deployment scripts or staged deployments | natural, you write the steps |
 
-- **build** compiles the project into a `.dacpac` (data-tier application package = a zip with the schema model):
-  - validation: every reference must exist (a view selecting a column that doesn't exist = build error), T-SQL syntax checked against the TARGET SQL version
-  - deployable artifact: one file that can be deployed to dev, test, prod
-
-## original vs [SDK-style](https://learn.microsoft.com/en-us/sql/ssdt/sql-server-data-tools-sdk-style) projects
+## original vs SDK-style projects
+- why it matters: the project type decides where you can build -> CI agents are often Linux
 
 | | original | SDK-style |
 | --- | --- | --- |
-| built on | MSBuild on .NET Framework, SSDT in Visual Studio | `Microsoft.Build.Sql` SDK, VS Code SQL Database Projects extension (also VS) |
-| platform | Windows only | cross-platform (.NET 8+) -> builds on Linux CI agents |
-| referencing other databases | project or `.dacpac` files | NuGet packages |
-| which files are in the project | every file listed in `.sqlproj` | all `.sql` files in the folder (globbing) -> drop a file in, it's included |
+| built on | MSBuild on .NET Framework, SSDT in Visual Studio | `Microsoft.Build.Sql` SDK (VS Code extension, VS 2022 preview) |
+| platform | Windows only | cross-platform (.NET 8+) |
+| reference other databases | project or `.dacpac` references | project, `.dacpac` and NuGet package references |
+| which files are included | files explicitly listed in `.sqlproj` | `.sql` files in the folder and subfolders by default (globbing), exclusions allowed |
 
-- new projects -> SDK-style
-- converting old -> SDK-style: back up the project, keep a `.dacpac` from before, convert, build, compare the two `.dacpac`s (DacpacVerify, module 5) to prove nothing changed
+- new projects -> SDK-style recommended
+- VS Code supports SDK-style, VS 2022 supports it in preview, VS 2026 currently supports original projects only
 
-## create, build, deploy
+## step 1: setup
+- install once per development environment / CI agent
+- commands below use Bash (`\` for line continuation)
+
+```bash
+# prerequisite: install a compatible .NET SDK (8 or 10)
+dotnet --version
+
+dotnet new install Microsoft.Build.Sql.Templates     # adds the "sqlproj" template
+dotnet tool install --global Microsoft.SqlPackage    # adds the sqlpackage command
 ```
-dotnet new sqlproj -n MyDatabaseProject          # new SDK-style project
-dotnet build MyDatabaseProject.sqlproj           # -> bin/Debug/MyDatabaseProject.dacpac
-dotnet tool install --global microsoft.sqlpackage
 
-# publish: create the database, or update it to match the dacpac
-sqlpackage /Action:Publish /SourceFile:bin/Debug/MyDatabaseProject.dacpac \
-  /TargetConnectionString:"Server=myserver.database.windows.net;Database=mydb;Authentication=Active Directory Default"
+## step 2: create the project + [target platform](https://learn.microsoft.com/en-us/sql/tools/sql-database-projects/concepts/target-platform)
 
-# preview without changing anything
-sqlpackage /Action:Script /SourceFile:bin/Debug/MyDatabaseProject.dacpac /TargetConnectionString:"..." /OutputPath:deploy-script.sql
-sqlpackage /Action:DeployReport /SourceFile:bin/Debug/MyDatabaseProject.dacpac /TargetConnectionString:"..." /OutputPath:report.xml
+```bash
+dotnet new sqlproj -n MyDatabaseProject -o MyDatabaseProject
+# -n = project name, -o = output folder
+cd MyDatabaseProject
 ```
+
+- target platform (DSP) = which SQL engine the project targets. set in `.sqlproj`:
+
+```xml
+<PropertyGroup>
+  <!-- SqlAzureV12 = Azure SQL Database, Sql160 = SQL Server 2022 -->
+  <DSP>Microsoft.Data.Tools.Schema.Sql.SqlAzureV12DatabaseSchemaProvider</DSP>
+</PropertyGroup>
 ```
--- Tables/Customers.sql : only the CREATE, never an ALTER
+
+- build: checks T-SQL syntax and supported features against this engine -> catches many compatibility problems early
+- deploy: checks platform compatibility with the target DB -> incompatible platforms block deployment by default
+- `/p:AllowIncompatiblePlatform=True` overrides this check, but doesn't make unsupported features work
+- a clean build does NOT guarantee deployment success (permissions, existing data, target state)
+
+| target | SQL engine |
+| --- | --- |
+| `Sql150` | SQL Server 2019 |
+| `Sql160` | SQL Server 2022 |
+| `Sql170` | SQL Server 2025 |
+| `SqlAzureV12` | Azure SQL Database |
+
+## step 3: add objects
+- normally one file per object, written as the desired `CREATE`
+
+```sql
+-- Tables/Customers.sql
+-- to add a column later: edit this CREATE, deploy generates the ALTER
 CREATE TABLE [dbo].[Customers]
 (
     [CustomerID] INT NOT NULL PRIMARY KEY,
@@ -77,30 +127,153 @@ CREATE TABLE [dbo].[Customers]
     [LastName] NVARCHAR(50) NOT NULL,
     [Email] NVARCHAR(100) NULL
 );
--- to add a column later: edit this CREATE, don't write ALTER TABLE
 ```
-- build errors stop the build; warnings don't. optional code analysis rules flag bad practice (deprecated syntax, `SELECT *` in views)
-- target platform is set in `.sqlproj` (e.g. `Sql140` = SQL Server 2017) -> using a feature that platform doesn't have (a 2025 vector function) fails the build -> catches "works on my Azure DB, fails on the customer's 2017 server"
-- start from an existing database: schema compare (or `Extract`) imports all objects into an empty project
 
-## [SqlPackage](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage) deploy behavior
-- SqlPackage compares the `.dacpac` (desired) with the target (actual) and generates a script for the difference
+- data changes / complex moves -> [pre/post-deployment scripts](https://learn.microsoft.com/en-us/sql/tools/sql-database-projects/concepts/pre-post-deployment-scripts)
+  - pre-deployment -> runs before schema changes, after the deployment plan is calculated
+  - post-deployment -> runs after schema changes
+  - included in the `.dacpac`, but not validated as part of the schema model
+  - run on every deployment by default -> make them safe to rerun (idempotent, e.g. `IF NOT EXISTS`)
+
+## step 4: build -> `.dacpac`
+
+```bash
+dotnet build    # checks schema, creates bin/Debug/MyDatabaseProject.dacpac
+```
+
+- `.dacpac` = database schema package -> same file can go to dev, test, prod
+- build checks:
+  - syntax and supported features against the target platform (step 2)
+  - object and column references -> unresolved references give warnings or errors
+- errors stop the build, warnings don't by default
+- optional code analysis flags bad practices (e.g. `SELECT *` in views)
+
+## step 5: preview (database unchanged)
+- why: review planned changes before deployment -> approval gate in a pipeline
+
+```bash
+# Active Directory Default requires an available Microsoft Entra credential
+# e.g. sign in through Azure CLI using az login
+CONNECTION_STRING="Server=myserver.database.windows.net;Database=mydb;Authentication=Active Directory Default;Encrypt=True"
+
+# output folder OUTSIDE the project -> globbing won't include generated .sql files
+mkdir -p ../deploy
+```
+
+### [Script](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-script) -> `.sql`
+
+```bash
+# generates the deployment T-SQL based on the current target -> human review
+sqlpackage /Action:Script \
+  /SourceFile:bin/Debug/MyDatabaseProject.dacpac \
+  /TargetConnectionString:"$CONNECTION_STRING" \
+  /OutputPath:../deploy/deploy-script.sql
+```
+
+### [DeployReport](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-deploy-drift-report) -> `.xml`
+
+```bash
+# structured report of planned changes and warnings
+# pipeline can check it automatically (e.g. fail on drops)
+sqlpackage /Action:DeployReport \
+  /SourceFile:bin/Debug/MyDatabaseProject.dacpac \
+  /TargetConnectionString:"$CONNECTION_STRING" \
+  /OutputPath:../deploy/report.xml
+```
+
+- use the same deployment settings for Script, DeployReport and Publish
+- preview doesn't lock the deployment plan -> changes to the target can affect the actual deployment
+
+## step 6: [publish](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-publish) -> apply changes
+
+```bash
+# compares desired (.dacpac) vs actual (target) again and applies the difference
+# if the target changed after preview, the new plan may differ
+sqlpackage /Action:Publish \
+  /SourceFile:bin/Debug/MyDatabaseProject.dacpac \
+  /TargetConnectionString:"$CONNECTION_STRING"
+```
 
 | case | result |
 | --- | --- |
-| database doesn't exist | creates all objects in dependency order |
-| existing database | only the `ALTER`/`CREATE`/`DROP` needed to match |
-| same `.dacpac` deployed again | nothing to do (idempotent) -> safe to re-run a pipeline |
-| many databases (one per tenant) | same `.dacpac` brings each one to the same schema, whatever version it was on |
+| database doesn't exist | creates the database and objects if permissions allow |
+| existing database | applies required schema changes according to publish settings |
+| same `.dacpac`, target unchanged | normally no schema changes, but pre/post scripts still run by default |
+| many databases (one per tenant) | each compared and deployed independently |
 
-- safety defaults: `BlockOnPossibleDataLoss=true` (stops if a change would lose data, e.g. dropping a column with data); objects in the database but not in the project are NOT dropped unless `DropObjectsNotInSource=true`
+### important publish properties
 
-| action | output | use |
+| property | default | meaning |
 | --- | --- | --- |
-| `Publish` | applies the changes | deploy |
-| `Script` | the T-SQL it would run | review / approval |
-| `DeployReport` | XML list of every create/alter/drop | automated checks in a pipeline |
-| `Extract` | live database -> `.dacpac` or `.sql` files | start a project, detect drift |
+| `BlockOnPossibleDataLoss` | `True` | blocks changes detected as possible data loss |
+| `DropObjectsNotInSource` | `False` | generally keeps extra objects that exist only in the target |
+| `AllowIncompatiblePlatform` | `False` | blocks incompatible target platforms |
+
+```bash
+# override defaults using /p:PropertyName=Value
+# example: remove eligible target-only objects
+# /p:DropObjectsNotInSource=True
+```
+
+- `BlockOnPossibleDataLoss=True` doesn't guarantee complete protection -> review the preview
+- `DropObjectsNotInSource=False` means the target can still contain extra objects after publishing
+
+## start from an existing database: [Extract](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-extract)
+- problem: the database already exists, but there's no project yet
+- Extract reads the live database schema -> `.dacpac`, `.sql` files or a SQL project
+- schema only by default
+
+```bash
+# default -> one .dacpac
+sqlpackage /Action:Extract \
+  /SourceConnectionString:"$CONNECTION_STRING" \
+  /TargetFile:../MyDatabase.dacpac
+
+# individual .sql files organized by schema and object type
+sqlpackage /Action:Extract \
+  /SourceConnectionString:"$CONNECTION_STRING" \
+  /TargetFile:../MyDatabaseFiles \
+  /p:ExtractTarget=SchemaObjectType
+
+# complete SQL project -> .sqlproj + individual .sql files
+sqlpackage /Action:Extract \
+  /SourceConnectionString:"$CONNECTION_STRING" \
+  /TargetFile:../ExtractedProject \
+  /p:ExtractTarget=SqlProject
+
+# keep extracted files outside the existing project to avoid duplicate objects
+```
+
+## section note
+### which action does what
+
+| action | input | output | changes the database? |
+| --- | --- | --- | --- |
+| `dotnet build` | `.sqlproj` + `.sql` files | `.dacpac` | no |
+| `Script` | `.dacpac` + target | `.sql` (deployment script) | no |
+| `DeployReport` | `.dacpac` + target | `.xml` (planned changes) | no |
+| `Publish` | `.dacpac` + target | applies changes | yes, if needed |
+| `Extract` | live database | `.dacpac` (default), `.sql` files or SQL project | no |
+| `DriftReport` | registered database | `.xml` (changes since DAC registration) | no |
+
+### DeployReport vs DriftReport vs Extract
+
+- **DeployReport** -> what changes are planned if I publish?
+- **DriftReport** -> what changed in the database since DAC registration? requires a registered DAC baseline
+- **Extract** -> what does the database schema look like now?
+
+### terminology
+
+| term | meaning |
+| --- | --- |
+| DSP | Database Schema Provider, defines the target platform |
+| DAC | Data-tier Application |
+| DacFx | Data-tier Application Framework, underlying technology for schema build and deployment |
+| `.sqlproj` | SQL project configuration |
+| `.dacpac` | compiled database schema package |
+| globbing | automatically include files matching a pattern |
+| idempotent | safe to repeat with the same intended result |
+| schema drift | difference between the expected and actual database schema |
 
 # Module 3
 ## source control
