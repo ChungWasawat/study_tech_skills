@@ -466,9 +466,9 @@ SET QUERY_STORE (WAIT_STATS_CAPTURE_MODE = ON);  -- per-query waits, not just at
 
 # Module 6
 ## blocking
-- normal and short-lived: one session holds a lock, another needs a conflicting lock on the same resource -> waits until the first commits or rolls back
+- normal and short-lived: one session holds a lock, another needs a conflicting lock on the same resource (row, page, table) -> waits until the first commits or rolls back
 - problem when it's long: one long transaction can make dozens of sessions wait -> app timeouts that look like "the database is down"
-- with RCSI (Azure SQL default) readers don't block writers, so remaining blocking is mostly writer vs writer, or sessions using higher isolation
+- with Read Committed Snapshot Isolation -RCSI (Azure SQL default) readers don't block writers, so remaining blocking is mostly writer vs writer, or sessions using higher isolation
 - **head blocker** = session at the top of the chain: it blocks others but isn't blocked itself (`blocking_session_id = 0`) -> fixing it releases the whole chain
 
 ```mermaid
@@ -482,7 +482,7 @@ flowchart LR
 ```
 -- who is blocked and by whom
 SELECT r.session_id, r.blocking_session_id, r.wait_type, r.wait_time, r.wait_resource, t.text, r.status
-FROM sys.dm_exec_requests AS r
+FROM sys.dm_exec_requests AS r                            
 CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
 WHERE r.blocking_session_id <> 0
 ORDER BY r.wait_time DESC;
@@ -490,16 +490,21 @@ ORDER BY r.wait_time DESC;
 -- 52 may be idle ("sleeping" with an open transaction) so it's not in dm_exec_requests -> look in sys.dm_exec_sessions (open_transaction_count)
 ```
 
-| cause of the head blocker | fix |
-| --- | --- |
-| long-running query | optimize, index, touch fewer rows |
-| sleeping session with open transaction (client timed out/cancelled, no rollback sent) | `SET XACT_ABORT ON` so errors/timeouts roll back the transaction |
-| app didn't fetch all result rows | fetch to completion |
-| session rolling back after KILL / deadlock | wait; avoid huge batches at peak (ADR makes rollback fast) |
-| orphaned connection (client crashed) | `KILL <session_id>;` |
+| cause of the head blocker | details | fix | Azure SQL DB handles by default |
+| --- | --- | --- | --- |
+| long-running query | one hold lock for a while and others wait for it | optimize query: adding index/rewriting to touch fewer rows (batch process) | yes: RCSI doesn't block read query |
+| sleeping session with uncommitted transaction | client timed out/cancelled -> no rollback sent  | `SET XACT_ABORT ON` so errors/timeouts roll back the transaction | no: RCSI and ADR can't handle exclusive write lock | 
+| app didn't fetch all result rows | rows that aren't fetched yet are locked | fetch to completion | no: RCSI and ADR can't handle exclusive write lock | 
+| session rolling back after KILL / deadlock | sessions continue to hold lock during rolling back too | wait; avoid huge batches at peak (ADR makes rollback fast) | yes: ADR prepare for the case |
+| orphaned connection | server doesn't detect disconnection immediately after client crashs or workstation restarts  | `KILL <session_id>;` | no: RCSI and ADR can't handle exclusive write lock | 
 
-- resolve: find head blocker -> what is it doing, will it finish soon? -> orphaned/idle -> `KILL` -> then fix the cause (plan, indexes, app transaction handling)
-- prevent: short transactions, commit quickly, `XACT_ABORT ON`, no user interaction or API calls inside a transaction
+- resolve active blocking:
+  - find head blocker
+  - evaluate 1. what is it doing? 2. will it finish soon? by itself or need external help?
+  - if it's orphaned/idle -> `KILL`
+  - review execution plan: fix the cause (plan, indexes, app transaction handling)
+- prevent: short transactions, commit quickly, `XACT_ABORT ON` in app code, no user interaction or API calls inside a transaction
+- Accelerated Database Recovery (ADR) undo changes almost instantaneously regardless of transaction size  
 
 ## [deadlocks](https://learn.microsoft.com/en-us/sql/relational-databases/sql-server-deadlocks-guide)
 - blocking resolves itself when the holder finishes; a deadlock never does: A holds row 1 and wants row 2, B holds row 2 and wants row 1 -> both wait forever
@@ -512,15 +517,18 @@ flowchart LR
     B -.wants.-> R1
 ```
 
-- the deadlock monitor checks every 5 s (more often, down to 100 ms, when deadlocks are frequent), picks a victim (the cheapest to roll back, or lower `DEADLOCK_PRIORITY`), rolls it back -> error **1205** to that client; the other transaction continues
+- the deadlock monitor checks every 5 s (more often, down to 100 ms, when deadlocks are frequent)
+- picks a victim (the cheapest to roll back, or lower `DEADLOCK_PRIORITY`)
+- rolls it back
+- send error **1205** to that client; the other transaction continues
 
 ## capture deadlocks (Extended Events)
 - to fix a deadlock you need the deadlock graph: which statements, which locks, in which order
 
 | platform | how |
 | --- | --- |
-| SQL Server / Managed Instance | built-in `system_health` session already captures deadlock reports |
-| Azure SQL Database | create a database-scoped event session for `sqlserver.database_xml_deadlock_report` |
+| SQL Server / Managed Instance | built-in `system_health` session already captures deadlock reports -> query the report from its ring buffer using `sys.dm_xe_session_targets` and `sys.dm_xe_sessions` |
+| Azure SQL Database | create a database-scoped event session for `sqlserver.database_xml_deadlock_report` -> query it using the database-scoped DMVs `sys.dm_xe_database_sessions` and `sys.dm_xe_database_session_targets` |
 
 ```
 CREATE EVENT SESSION [deadlocks] ON DATABASE
@@ -530,6 +538,10 @@ WITH (STARTUP_STATE = ON, MAX_MEMORY = 4 MB);
 GO
 ALTER EVENT SESSION [deadlocks] ON DATABASE STATE = START;
 GO
+
+-- Query deadlock events from the ring buffer
+DECLARE @tracename sysname = N'deadlocks';
+
 -- read the ring buffer: one row per deadlock with its XML graph
 SELECT d.value('(/event/@timestamp)[1]', 'datetime2') AS deadlock_time,
        d.query('/event/data[@name=''xml_report'']/value/deadlock') AS deadlock_xml
@@ -544,19 +556,19 @@ ORDER BY deadlock_time DESC;
 - reading the graph:
   - **victim-list**: which transaction was killed
   - **process-list**: each session's statement, isolation level, lock mode it wanted
-  - **resource-list**: the locked objects/keys, who owns and who waits
+  - **resource-list**: the locked resource -objects/keys, who owns and who waits
 - Azure portal can also alert on deadlock count
 
 ## prevent + handle deadlocks
 
-| technique | why it helps |
-| --- | --- |
-| access objects in the same order everywhere (e.g. always Orders then OrderLines) | a cycle can't form if everyone locks in the same order; procedures make it easy to standardize |
-| short transactions | locks held for less time -> less chance of overlap |
-| RCSI + optimized locking | readers take no shared locks; writers hold fewer locks |
-| indexes that narrow scans | a scan locks many rows it doesn't need |
-| Query Store plan forcing | if a new plan (e.g. scan instead of seek) started the deadlocks |
-| retry on 1205 in the app | deadlocks can't be fully prevented -> victim retries after a short random delay |
+| technique | prevent/ handle | why it helps |
+| --- | --- | --- |
+| access objects in the same order everywhere (e.g. always Orders then OrderLines) | prevent | a cycle can't form if everyone locks in the same order; procedures make it easy to standardize |
+| short transactions | prevent | locks held for less time -> less chance of overlap |
+| RCSI + optimized locking(Azure SQL DB) | prevent | readers take no shared locks; writers hold fewer locks |
+| indexes that narrow scans | prevent | a scan locks many rows it doesn't need at the time |
+| Query Store plan forcing | prevent | if a new plan (e.g. scan instead of seek) started the deadlocks, then forcing previous plan reduce deadlock |
+| retry on 1205 in the app | handle | deadlocks can't be fully prevented -> victim retries after a short random delay |
 
 ```
 DECLARE @retry int = 0;
