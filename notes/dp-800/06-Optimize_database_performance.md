@@ -218,32 +218,55 @@ COMMIT;
 | estimated | `SET SHOWPLAN_XML ON` / Display Estimated Execution Plan (in SSMS) | chosen operators + estimated row counts; query is NOT run (safe on prod) |
 | actual | `SET STATISTICS XML ON` / Include Actual Execution Plan (in SSMS) | everything above + actual rows, time, memory grant, runtime warnings (query runs) |
 
-- read data flow right -> left: rightmost operators read tables/indexes, the leftmost returns the result; arrow thickness = row count
+- 2 ways to read the same plan, both correct:
+
+| direction | follows | meaning |
+| --- | --- | --- |
+| left -> right, top -> bottom (lesson) | control flow | the leftmost operator (SELECT) starts and asks its child operators for rows, which ask their children... |
+| right -> left | data flow | rows are produced by the rightmost operators (table/index reads) and flow left to the result; arrow thickness = row count |
+
+- for tuning, start at the right (where data is read: scans, seeks, row estimates), then follow the arrows left
 - most important check: estimated vs actual rows. estimate 100, actual 10,000 -> statistics are stale/missing -> optimizer picked a plan for the wrong amount of data (wrong join type, too small memory grant -> spill) -> `UPDATE STATISTICS`
 
 ## common plan issues
 
-| sign | meaning | fix |
+### [operator](https://learn.microsoft.com/en-us/sql/relational-databases/showplan-logical-and-physical-operators-reference) types
+
+| operator types | how it works | fix/ how it's good |
 | --- | --- | --- |
 | Table / Clustered Index Scan on a big table | reads every row to find a few | index on the filter column (a scan is fine for small tables or when most rows are needed) |
-| Index Seek | goes straight to the matching rows | good |
-| estimated << actual rows | stale statistics | `UPDATE STATISTICS` |
-| Key Lookup (with nested loops) | nonclustered index found the rows but lacks some selected columns -> one extra lookup per row | add those columns with `INCLUDE` (bigger index, slower writes) |
-| thick arrows early in the flow | many rows read then filtered late | filter earlier, index |
-| green "Missing Index" text | optimizer suggestion | review before creating; it doesn't consider other queries or write cost |
+| Index Seek | goes straight to the matching rows | good at finding a few rows from large table  |
 
-## [operator](https://learn.microsoft.com/en-us/sql/relational-databases/showplan-logical-and-physical-operators-reference) warnings (yellow triangle)
+### other issues
+
+| sign | meaning | fix |
+| --- | --- | --- |
+| estimated << actual rows | stale statistics, leading to choose inefficient method like nested loop join instead of hash join  | `UPDATE STATISTICS` or enabling automatic statistics |
+| Key Lookup (with nested loops) | nonclustered index found the rows but lacks some selected columns -> one extra lookup per row | add those columns with `INCLUDE` (bigger index, slower writes), with the key still is the nonclustered index not those include |
+| thick arrows early in the flow | many rows read then filtered late | filter/ use index earlier |
+| green "Missing Index" text in execution plan | optimizer suggestion | right click it -> missing index details -> review suggestion before creating; it doesn't consider other queries or write cost |
+
+> added (not in lesson): what "Missing Index Details" generates. source: [missing index suggestions](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/tune-nonclustered-missing-index-suggestions)
+
+```
+-- key lookup operators
+CREATE NONCLUSTERED INDEX IX_Orders_CustomerID
+ON dbo.Orders (CustomerID)                                  -- key column: used to search (WHERE)
+INCLUDE (OrderDate, TotalAmount, ShippingAddress);          -- included: just carried along for SELECT
+```
+
+## operator warnings (yellow triangle)
 
 | warning | meaning | fix |
 | --- | --- | --- |
-| missing statistics | optimizer guessed row counts | create/update statistics |
+| missing statistics | optimizer guessed row counts instead of using actual data distribution | create/update statistics on the columns |
 | excessive memory grant | reserved much more memory than used -> other queries wait for memory | update stats, filter earlier |
 | no join predicate | Cartesian product (every row x every row) | fix the `ON` clause |
 | implicit conversion | column and parameter types differ (`varchar` column, `nvarchar` parameter) -> SQL converts every row -> scan instead of seek | match parameter type to column |
 | sort/hash spill to tempdb | memory grant too small, work written to disk | update stats, reduce rows before sorting |
 
 ## DMVs
-- a plan explains ONE query; dynamic management views tell you WHICH queries to look at (most CPU, most reads, running now, waiting)
+- a plan explains ONE query; dynamic management views tell you WHICH current queries to look at (most CPU, most reads, running now, waiting)
 - permission: `VIEW DATABASE STATE` (Azure SQL DB), `VIEW SERVER STATE` (SQL Server)
 - `sys.dm_exec_query_stats` only covers plans still in cache -> resets on restart/eviction (Query Store keeps history)
 
@@ -257,6 +280,7 @@ COMMIT;
 | `sys.dm_os_waiting_tasks` | tasks waiting and on which resource |
 
 ```
+-- Find the most expensive queries
 -- top 10 by average CPU (microseconds)
 SELECT TOP 10
     qs.total_worker_time / qs.execution_count AS avg_cpu_time,
@@ -269,34 +293,82 @@ FROM sys.dm_exec_query_stats AS qs
 CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st      -- handle -> text
 ORDER BY avg_cpu_time DESC;
 -- SUBSTRING cuts out the one statement from a batch/procedure (offsets are in bytes, nvarchar = 2 bytes)
+-- high avg_logical_reads -> often point to missing index/ inefficient plan from heavy I/O
+-- careful to interpret: 1 massive query once a day > thousands moderate queries per hour
 
+-- Check currently executing queries
 -- running now
-SELECT r.session_id, r.status, r.wait_type, r.wait_time, r.blocking_session_id, r.cpu_time, r.logical_reads, t.text
+SELECT 
+    r.session_id, 
+    r.status, 
+    r.wait_type, r.wait_time,  -- identify whether a query is waiting on locks or other resources
+    r.blocking_session_id, 
+    r.cpu_time, r.logical_reads, 
+    t.text
 FROM sys.dm_exec_requests AS r
 CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
 WHERE r.session_id > 50   -- skip system sessions
-ORDER BY r.cpu_time DESC;
+ORDER BY r.cpu_time DESC; -- add logical reads to find I/O heavy queries
+-- sys.dm_exec_requests = snapshot of every currently running request
 
+-- Discover missing indexes
 -- missing indexes, ranked by estimated benefit
-SELECT mid.statement AS table_name, mid.equality_columns, mid.inequality_columns, mid.included_columns,
-       migs.avg_total_user_cost * migs.avg_user_impact * (migs.user_seeks + migs.user_scans) AS improvement_measure
+-- sys.dm_db_missing_index_details shows the table, equality/ inequality columns, included columns
+-- sys.dm_db_missing_index_group_stats provides an improvement measure that estimates the cost reduction
+SELECT  mid.statement AS table_name, 
+        mid.equality_columns, 
+        mid.inequality_columns, 
+        mid.included_columns,
+        migs.avg_total_user_cost * migs.avg_user_impact * (migs.user_seeks + migs.user_scans) AS improvement_measure
 FROM sys.dm_db_missing_index_groups AS mig
 INNER JOIN sys.dm_db_missing_index_group_stats AS migs ON migs.group_handle = mig.index_group_handle
 INNER JOIN sys.dm_db_missing_index_details AS mid ON mig.index_handle = mid.index_handle
-ORDER BY improvement_measure DESC;
+ORDER BY improvement_measure DESC; -- sort all missing index recommendation
 ```
 - missing-index suggestions: put equality columns first, then inequality, include the rest; check for overlap with existing indexes and the write cost before creating
+- this is only for query in cache so every new query needs to test query performance and write overhead before adding them to production
 - workflow: DMVs find the expensive query -> its plan shows why (scan, stale stats, key lookup, implicit conversion) -> fix -> measure again
+
+## monitor active sessions and waiting tasks
+- `sys.dm_exec_sessions` -> every authenticated session: sign-in time, host name, program name, cumulative CPU + reads
+- `sys.dm_os_waiting_tasks` -> which tasks are waiting right now, and on what resource
+- combine them -> "who is connected, and what are they stuck on?" -> essential for blocking + resource contention (module 6)
+
+| DMV | answers |
+| --- | --- |
+| `sys.dm_exec_sessions` | authenticated session: who is connected, from where, with which app, how much CPU/reads so far |
+| `sys.dm_os_waiting_tasks` | which task is waiting, wait type, how long, blocked by which session |
+
+> extra: example queries. source: [sys.dm_exec_sessions](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-exec-sessions-transact-sql), [sys.dm_os_waiting_tasks](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-os-waiting-tasks-transact-sql)
+```
+-- user sessions, heaviest first
+SELECT session_id, login_name, host_name, program_name, login_time, status, cpu_time, logical_reads
+FROM sys.dm_exec_sessions
+WHERE is_user_process = 1
+ORDER BY cpu_time DESC;
+
+-- what those sessions are waiting on
+SELECT wt.session_id, s.login_name, s.program_name,
+       wt.wait_type, wt.wait_duration_ms, wt.blocking_session_id, wt.resource_description
+FROM sys.dm_os_waiting_tasks AS wt
+JOIN sys.dm_exec_sessions AS s ON wt.session_id = s.session_id
+WHERE s.is_user_process = 1
+ORDER BY wt.wait_duration_ms DESC;
+```
+- `is_user_process = 1` -> skip SQL's own background sessions
+- `wait_type` starting with `LCK_` = waiting for a lock (blocking); `PAGEIOLATCH_` = waiting for disk reads
+- `blocking_session_id` -> which session holds what this task needs
 
 # Module 5
 ## [Query Store](https://learn.microsoft.com/en-us/sql/relational-databases/performance/monitoring-performance-by-using-the-query-store)
 - the plan cache only knows "now". Query Store is a flight recorder inside the database: it keeps queries, their plans and runtime stats over time -> you can answer "what changed since yesterday?"
 - main use: plan regressions (a deploy, a stats update or a compat level change gives a query a worse plan)
-- ON by default in Azure SQL DB; survives restarts because it's stored in the database
+- ON by default in Azure SQL DB; survives restarts because it's stored in the database via asynchronously writing from production (minimize overhead).
+  - can configure the retention period, maximum storage size, and capture mode using `ALTER DATABASE SET QUERY_STORE` options.
 
 | store | keeps |
 | --- | --- |
-| plan store | every plan a query has had |
+| plan store | every execution plan a query has had |
 | runtime stats store | CPU, duration, reads, rows per plan per time interval |
 | wait stats store | what each query waited on (CPU, lock, IO, memory) |
 
@@ -304,11 +376,12 @@ ORDER BY improvement_measure DESC;
 
 | view | use |
 | --- | --- |
-| Regressed Queries | queries slower than before -> compare old and new plan |
+| video: Regressed Queries | queries slower than before -> compare old and new plan |
 | Top Resource Consuming Queries | daily tuning starting point |
-| Queries With High Variation | same query sometimes fast, sometimes slow -> parameter sensitivity / data skew |
-| Queries With Forced Plans | see and manage forced plans |
+| Queries With High Variation | fluctuation detect: same query sometimes fast, sometimes slow -> parameter sensitivity / data skew |
+| text and images: Queries With Forced Plans | see and manage currently forced plans |
 | Query Wait Statistics | waits by category -> which queries wait on locks vs IO vs CPU |
+
 
 ```
 -- top 10 by avg duration in the last hour (microseconds)
@@ -316,10 +389,10 @@ SELECT TOP 10 qt.query_sql_text, q.query_id, p.plan_id,
        ROUND(CONVERT(FLOAT, SUM(rs.avg_duration * rs.count_executions))
              / NULLIF(SUM(rs.count_executions), 0), 2) AS avg_duration,
        SUM(rs.count_executions) AS total_executions
-FROM sys.query_store_query_text AS qt
-INNER JOIN sys.query_store_query AS q ON qt.query_text_id = q.query_text_id
-INNER JOIN sys.query_store_plan AS p ON q.query_id = p.query_id
-INNER JOIN sys.query_store_runtime_stats AS rs ON p.plan_id = rs.plan_id
+FROM sys.query_store_query_text AS qt                                        -- query text
+INNER JOIN sys.query_store_query AS q ON qt.query_text_id = q.query_text_id  -- query metadata 
+INNER JOIN sys.query_store_plan AS p ON q.query_id = p.query_id              -- execution plan
+INNER JOIN sys.query_store_runtime_stats AS rs ON p.plan_id = rs.plan_id     -- runtime stat
 WHERE rs.last_execution_time > DATEADD(HOUR, -1, GETUTCDATE())
 GROUP BY qt.query_sql_text, q.query_id, p.plan_id
 ORDER BY avg_duration DESC;
@@ -327,19 +400,32 @@ ORDER BY avg_duration DESC;
 ```
 
 ## force a plan / Query Store hints
-- **force plan**: tell SQL to always use a known good plan for a query -> fast rollback of a regression while you find the real cause (stats, index, code)
-- **Query Store hints**: attach a query hint (`MAXDOP`, `RECOMPILE`, memory grant limits) to a query by its id -> change behavior without changing app code (useful for third-party apps)
-```
-EXEC sp_query_store_force_plan @query_id = 42, @plan_id = 17;
-EXEC sp_query_store_unforce_plan @query_id = 42, @plan_id = 17;
+### force plan
+- tell SQL optimizer to always use a known good plan for a query -> fast rollback of a regression while you find the real cause (stats, index, code) [useful during deployment]
 
-EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (MAXDOP 1)';
-EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (RECOMPILE)';   -- new plan per execution, for parameter sensitivity
-EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 10)';
-EXEC sp_query_store_clear_hints @query_id = 42;
-
-ALTER DATABASE CURRENT SET QUERY_STORE (WAIT_STATS_CAPTURE_MODE = ON);  -- per-query waits
 ```
+EXEC sp_query_store_force_plan @query_id = 42, @plan_id = 17;        
+EXEC sp_query_store_unforce_plan @query_id = 42, @plan_id = 17;      
+```
+
+### Query Store hints
+- attach a query hint (`MAXDOP`, `RECOMPILE`, memory grant limits) to a query by its id -> change behavior without changing app code (useful for third-party apps)
+
+```
+EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (MAXDOP 1)';    -- limit a query to a single thread
+EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (RECOMPILE)';   -- recompile plan per execution, for parameter sensitivity
+EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 10)';  -- combine multiple hints in a single call
+EXEC sp_query_store_clear_hints @query_id = 42;                                       -- remove a hint
+```
+
+### Analyze wait statistics per query
+
+```
+ALTER DATABASE CURRENT 
+SET QUERY_STORE (WAIT_STATS_CAPTURE_MODE = ON);  -- per-query waits, not just at the server level
+```
+
+### what to use
 
 | problem | tool |
 | --- | --- |
@@ -349,24 +435,34 @@ ALTER DATABASE CURRENT SET QUERY_STORE (WAIT_STATS_CAPTURE_MODE = ON);  -- per-q
 | can't change the app's SQL | Query Store hints |
 
 ## [Query Performance Insight](https://learn.microsoft.com/en-us/azure/azure-sql/database/query-performance-insight-use) (QPI)
-- portal view built on Query Store for people who don't want to write DMV queries: database -> Intelligent Performance -> Query Performance Insight
-- default: top 5 queries by CPU; Custom tab: metric (CPU, duration, execution count), period (24 h, week, month), 5/10/20 queries, aggregation (sum/max/min/avg)
-- click a query -> CPU, duration and execution count charts + query text
+- Azure portal view built on Query Store for people who don't want to write DMV queries:
+  - database -> Intelligent Performance -> Query Performance Insight
+- default: top 5 queries by CPU;
+  - Custom tab:
+    - metric (CPU, duration, execution count)
+    - period (24 h, week, month)
+    - 5/10/20 queries
+    - aggregation (sum/max/min/avg)
+- click a query -> CPU, duration and execution count charts (3 charts) + query text
 - shows Database Advisor recommendations (create index, parameterize) as annotations -> apply from the portal
 - limits: needs Query Store running; only shows top 5-20 queries
 
 ## best practices
-- capture mode `AUTO` (ignores tiny one-off queries), size-based cleanup `AUTO`
+- capture mode = `AUTO` (ignores tiny one-off queries), size-based cleanup = `AUTO` (remove old data)
+  - filter out infrequent queries and queries with negligible resource consumption
 - check Regressed Queries after deployments, statistics updates, index changes, compat level upgrades
-- forced plans are a temporary fix -> they can break later if the schema changes; fix the root cause
+- forced plans are a temporary fix -> they can break later if the schema changes; for permanent, fix the root cause through index tuning, statistics updates, or query rewrites
 - most common Query Store problem: it runs out of space and silently switches to READ_ONLY -> stops collecting, nobody notices
-```
-SELECT actual_state_desc, desired_state_desc, current_storage_size_mb, max_storage_size_mb, readonly_reason
-FROM sys.database_query_store_options;    -- actual READ_ONLY while desired READ_WRITE = problem
-
-ALTER DATABASE CURRENT SET QUERY_STORE (MAX_STORAGE_SIZE_MB = 1024);
-ALTER DATABASE CURRENT SET QUERY_STORE CLEAR;   -- or remove all collected data
-```
+  - check `sys.database_query_store_options`
+    ```
+    SELECT actual_state_desc, desired_state_desc, current_storage_size_mb, max_storage_size_mb, readonly_reason
+    FROM sys.database_query_store_options;    -- actual READ_ONLY while desired READ_WRITE = problem
+    ```
+  - `actual_state_desc` shows `READ_ONLY` while `desired_state_desc` shows `READ_WRITE`, Query Store switched itself. The `readonly_reason` column tells you why. To restore normal operation, increase the maximum storage size or clear old data:
+    ```
+    ALTER DATABASE CURRENT SET QUERY_STORE (MAX_STORAGE_SIZE_MB = 1024);
+    ALTER DATABASE CURRENT SET QUERY_STORE CLEAR;   -- or remove all collected data
+    ```
 
 # Module 6
 ## blocking
@@ -485,11 +581,9 @@ END;
 ```
 
 ## note
-- lesson's MAXDOP code had no values -> I used `SET MAXDOP = 8`, `OPTION (MAXDOP 1)`
-- Business Critical = 1 primary + 3 secondaries, one secondary readable for free (read scale-out)
 - `ALLOW_SNAPSHOT_ISOLATION` is already ON in Azure SQL DB (lesson says you must enable it -> true for SQL Server)
 - lesson's oversell example doesn't really show isolation behavior (both SELECTs run before both UPDATEs; under REPEATABLE READ it would deadlock) -> fix with a conditional `UPDATE` or `UPDLOCK, HOLDLOCK`
-- execution plans are read right -> left (lesson said left to right)
+- plan reading direction: lesson's left -> right = control flow, right -> left = data flow; both are valid
 - lesson's blocking query filters `blocking_session_id <> 0`, so the head blocker itself isn't in the result -> look for ids that appear as blockers but aren't blocked
 - lesson's retry block had no loop ("retry logic here") -> wrote a WHILE version
 - Query Store and `dm_exec_query_stats` times are in microseconds
