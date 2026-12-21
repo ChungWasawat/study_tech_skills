@@ -67,11 +67,12 @@ flowchart LR
 | --- | --- | --- |
 | built on | MSBuild on .NET Framework, SSDT in Visual Studio | `Microsoft.Build.Sql` SDK (VS Code extension, VS 2022 preview) |
 | platform | Windows only | cross-platform (.NET 8+) |
-| reference other databases | project or `.dacpac` references | project, `.dacpac` and NuGet package references |
+| reference other databases | project or `.dacpac` references | project, `.dacpac` and NuGet package references(database dependency follows the same pattern) |
 | which files are included | files explicitly listed in `.sqlproj` | `.sql` files in the folder and subfolders by default (globbing), exclusions allowed |
 
 - new projects -> SDK-style recommended
 - VS Code supports SDK-style, VS 2022 supports it in preview, VS 2026 currently supports original projects only
+- existing project -> SDK style = 1. back up project file 2. archive `.dacpac` 3. modify `.sqlproj` (converting to SDK style) 4. compare before and after `.dacpac`
 
 ## step 1: setup
 - install once per development environment / CI agent
@@ -88,7 +89,7 @@ dotnet tool install --global Microsoft.SqlPackage    # adds the sqlpackage comma
 ## step 2: create the project + [target platform](https://learn.microsoft.com/en-us/sql/tools/sql-database-projects/concepts/target-platform)
 
 ```bash
-dotnet new sqlproj -n MyDatabaseProject -o MyDatabaseProject
+dotnet new sqlproj -n MyDatabaseProject -o MyDatabaseProject        # get .sqlproj
 # -n = project name, -o = output folder
 cd MyDatabaseProject
 ```
@@ -115,7 +116,8 @@ cd MyDatabaseProject
 | `SqlAzureV12` | Azure SQL Database |
 
 ## step 3: add objects
-- normally one file per object, written as the desired `CREATE`
+- normally one `.sql` file per object, written as the desired `CREATE`
+- default globbing pattern picks `.sql` files up automatically
 
 ```sql
 -- Tables/Customers.sql
@@ -146,10 +148,12 @@ dotnet build    # checks schema, creates bin/Debug/MyDatabaseProject.dacpac
   - syntax and supported features against the target platform (step 2)
   - object and column references -> unresolved references give warnings or errors
 - errors stop the build, warnings don't by default
-- optional code analysis flags bad practices (e.g. `SELECT *` in views)
+- optional SQL code analysis flags bad practices (e.g. `SELECT *` in views, deprecated join syntax)
 
 ## step 5: preview (database unchanged)
 - why: review planned changes before deployment -> approval gate in a pipeline
+- for existing database: process to build project via `.dacpac` is idempotent, so it generates `ALTER` statements to close 
+- for new database, use `sqlpackage` to navigate object dependency and create each object in the correct order
 
 ```bash
 # Active Directory Default requires an available Microsoft Entra credential
@@ -183,6 +187,8 @@ sqlpackage /Action:DeployReport \
 
 - use the same deployment settings for Script, DeployReport and Publish
 - preview doesn't lock the deployment plan -> changes to the target can affect the actual deployment
+
+**end of lesson2**
 
 ## step 6: [publish](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-publish) -> apply changes
 
@@ -277,7 +283,7 @@ sqlpackage /Action:Extract \
 
 # Module 3
 ## source control
-- once the database is files, Git gives you history (who changed what, when, why), branches, reviews and rollback to any version
+- once the database is files (`.sql`, `.sqlproj`), Git gives you history (who changed what, when, why), branches, reviews and rollback to any version
 ```
 cd MyDatabaseProject
 git init
@@ -303,7 +309,7 @@ MyDatabaseProject/
 └── PostDeploy.sql
 ```
 ```
-# .gitignore -> build output is not source, CI rebuilds the dacpac
+# .gitignore -> build output is not source, CI rebuilds the dacpac every CI/CD build
 bin/
 obj/
 *.dacpac
@@ -324,8 +330,8 @@ flowchart LR
 | pre-deployment | before the schema changes | prepare data for a change the diff can't handle (copy data out of a column that will be dropped, fix rows that would break a new constraint) |
 | post-deployment | after the schema changes | seed/refresh reference data, app defaults, move data into new columns |
 
-- only ONE pre and ONE post script per project -> to keep files small, the main script includes others with SQLCMD `:r`
-```
+- only ONE pre and ONE post script per project (`.sqlproj`) -> to keep files small, the main script includes others with SQLCMD `:r`
+```XML
 <ItemGroup>
     <PreDeploy Include="Scripts\PreDeployment\prep-db.sql" />
 </ItemGroup>
@@ -333,14 +339,14 @@ flowchart LR
     <PostDeploy Include="PostDeploy.sql" />
 </ItemGroup>
 
-<!-- SDK-style globbing would compile every .sql as a schema object -> exclude the included files -->
+<!-- SDK-style globbing would compile every .sql as a schema object -> exclude the included files (build remove=prevent compilation, none include=keep the file visible in the project -->
 <ItemGroup>
     <Build Remove="Scripts\PostDeployment\seed-statuses.sql" />
     <None Include="Scripts\PostDeployment\seed-statuses.sql" />
 </ItemGroup>
 ```
 ```
--- PostDeploy.sql : just includes
+-- PostDeploy.sql : just copy files into the project
 :r .\Scripts\PostDeployment\seed-statuses.sql
 :r .\Scripts\PostDeployment\seed-regions.sql
 :r .\Scripts\PostDeployment\seed-app-settings.sql
