@@ -494,7 +494,9 @@ flowchart LR
 ```
 
 ## GitHub Actions ([`azure/sql-action`](https://github.com/azure/sql-action))
-- action that deploys `.dacpac`, `.sqlproj` (builds first) or plain `.sql` scripts; auth with SQL login, Entra ID, or service principal
+- githubs actions workflows -> `github/workflows/` as YAML
+- `azure/sql-action` in Azure SQL DB
+  - action that deploys `.dacpac`, `.sqlproj` (builds first) or plain `.sql` scripts; auth with SQL login, Entra ID, or service principal
 - 2 jobs: `build` uploads the artifact, `deploy` downloads it -> build-once pattern
 ```
 # .github/workflows/sql-deploy.yml
@@ -504,7 +506,7 @@ on:
     branches: [main]
 
 permissions:
-  id-token: write        # lets the job request an OIDC token for azure/login
+  id-token: write        # lets the job request an OIDC token for azure/login?
   contents: read
 
 jobs:
@@ -525,7 +527,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: production                 # environment protection rules (reviewers) apply here
     steps:
-    - uses: actions/download-artifact@v4
+    - name: Download dacpac artifact
+      uses: actions/download-artifact@v4
       with:
         name: dacpac
     - uses: azure/login@v2                  # OIDC: no client secret stored
@@ -571,17 +574,26 @@ steps:
     DeploymentAction: 'Publish'
     DacpacFile: '$(Build.ArtifactStagingDirectory)/Database.dacpac'
 
-# Linux alternative: script step -> sqlpackage /Action:Publish ... /TargetConnectionString:"$(ConnectionString)"
+# Linux alternative: script step - install and use SqlPackage directly
+steps:
+- script: dotnet tool install --global microsoft.sqlpackage
+  displayName: 'Install SqlPackage'
+
+- script: |
+    sqlpackage /Action:Publish \
+      /SourceFile:$(Build.ArtifactStagingDirectory)/Database.dacpac \
+      /TargetConnectionString:"$(ConnectionString)"
+  displayName: 'Deploy database'
 ```
 
 ## secrets management
-- a connection string in YAML = a password in Git history forever -> never hardcode
+- Both GitHub Actions and Azure DevOps, needs a connection credentials in YAML. using a password in Git -> its history exist forever so never hardcode
 
 | option | how | note |
 | --- | --- | --- |
-| GitHub repository secrets | Settings -> Secrets and variables -> Actions, used as `${{ secrets.NAME }}` | any workflow in the repo can read |
+| GitHub repository secrets | Settings -> Secrets and variables -> Actions -> New repository secret, used as `${{ secrets.NAME }}` | any workflow in the repo can read |
 | GitHub environment secrets | defined on an environment (production) | only jobs targeting that environment can read -> prod secret protected by its approval rules |
-| OIDC / workload identity federation | `azure/login` with client/tenant/subscription IDs, Azure trusts GitHub's token | no client secret to store or rotate |
+| OpenID Connect -OIDC / workload identity federation | `azure/login` with client/tenant/subscription IDs, Azure trusts GitHub's token | no client secret to store or rotate |
 | Azure Key Vault | Azure DevOps: Key Vault task / variable group linked to Key Vault; GitHub: `azure/login` then Azure CLI | central storage, rotation, audit |
 | Azure DevOps secret variables / variable groups | marked secret -> masked in logs | |
 
@@ -592,10 +604,10 @@ steps:
 
 | control | platform | does |
 | --- | --- | --- |
-| environment protection rules | GitHub (Settings -> Environments) | required reviewers, wait timer, only allowed branches (only `main` can deploy to prod) |
-| [branch policies](https://learn.microsoft.com/en-us/azure/devops/repos/git/branch-policies-overview) | Azure DevOps | min reviewers, build validation, all comments resolved, automatically included reviewers |
+| environment protection rules | GitHub (Settings -> Environments), Azure DevOps | need these before production: required reviewers, wait timer (delay between approval and execution), only allowed branches (only `main` can deploy to prod) |
+| [branch policies](https://learn.microsoft.com/en-us/azure/devops/repos/git/branch-policies-overview) | Azure DevOps | need these before production: min reviewers, build validation, all comments resolved, automatically included reviewers |
 | branch protection / rulesets | GitHub | same idea: required reviews + status checks before merge |
-| `CODEOWNERS` | GitHub (Azure DevOps: automatically included reviewers) | requests review from owners of changed paths; enforced only with "Require review from Code Owners" |
+| `CODEOWNERS` | GitHub (Azure DevOps: automatically included reviewers policy) | need these: requests review from members of `db-team` of changed paths; enforced only with "Require review from Code Owners" |
 | branch control check | Azure DevOps service connections | the prod service connection can only be used by pipelines running from `main` |
 | approvals and checks | Azure DevOps environments | a person must approve before the stage runs |
 
