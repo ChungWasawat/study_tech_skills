@@ -531,6 +531,8 @@ jobs:
       uses: actions/download-artifact@v4
       with:
         name: dacpac
+    - name: Install SqlPackage
+      run: dotnet tool install --global Microsoft.SqlPackage
     - uses: azure/login@v2                  # OIDC: no client secret stored
       with:
         client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -627,12 +629,20 @@ steps:
 | unit tests | wrong logic in one procedure/function | fast, test database |
 | integration tests | full scenarios across objects (procedure -> trigger -> view, sequences) | slowest, deployed database |
 
-## [SQL Server unit tests](https://learn.microsoft.com/en-us/sql/ssdt/verifying-database-code-by-using-sql-server-unit-tests) (SSDT, Visual Studio)
+## [SQL Server unit tests](https://learn.microsoft.com/en-us/sql/ssdt/verifying-database-code-by-using-sql-server-unit-tests) (SQL Server Data Tools -SSDT in Visual Studio)
 - each test has 3 parts:
-  - **pre-test**: insert the data the test needs
+  - **pre-test**: set up the data the test needs, clear leftover data from previous run
   - **test**: run the procedure, then a query whose result is checked
   - **post-test**: delete the test data -> next test starts clean
-- create: SQL Server Object Explorer -> right-click procedure -> **Create Unit Tests** -> creates a C# test project -> set test connection -> tick **Automatically deploy the database project before unit tests are run** (tests always run against the current schema)
+
+### Unit testing
+- create with SQL server in visual studio:
+  -> SQL Server Object Explorer
+  -> right-click procedure
+  -> **Create Unit Tests**
+  -> creates a C# test project
+  -> set test connection
+  -> tick **Automatically deploy the database project before unit tests are run** (tests always run against the current schema)
 
 | test condition | passes when |
 | --- | --- |
@@ -661,6 +671,7 @@ DELETE FROM [Sales].[Customer] WHERE [CustomerID] = @CustomerID;
 ```
 
 ## negative tests
+- open `.cs` in Solution Explorer 
 - test that the procedure FAILS when it should, e.g. cancelling an order that's already shipped must raise an error
 - add an attribute to the generated `.cs` test method -> the test passes only if that error is raised; if the procedure silently succeeds, the test fails
 ```
@@ -671,8 +682,16 @@ public void Sales_uspCancelOrder_FilledOrder_Test()
 
 ## integration tests
 - run against a dedicated test database, never production
+  - questions:
+    - Does a sequence of stored procedure calls leave the database in the expected state?
+    - Do triggers fire correctly when data arrives through the application layer?
+    - Do views return accurate results after a series of related table changes?
 - reset it to a known state before each run (redeploy + seed scripts) -> results are repeatable
 - connection strings in config, not in tests -> same tests run on a laptop and in CI
+  - test database needs to be in test environment
+    - isolate test from production
+    - reset to a known state
+    - externalize connection string: CI pipeline can find the configuration files
 
 ## tests in CI/CD
 ```
@@ -696,7 +715,6 @@ public void Sales_uspCancelOrder_FilledOrder_Test()
 - lesson implies SqlPackage always drops unknown objects -> by default it doesn't drop objects missing from the project (`DropObjectsNotInSource=false`) and blocks on data loss; a column missing from a table definition is still a drop that data-loss protection can block. either way drift must be handled before deploying
 - GitHub OIDC needs `permissions: id-token: write`; lesson's workflow still uses a connection string secret -> OIDC only replaces the Azure login secret unless the connection string uses Entra auth
 - `CODEOWNERS` only requests reviewers -> branch protection enforces it
-- lesson's unit test had no post-test section -> added cleanup
 
 # Exercise
 [exercise](https://learn.microsoft.com/en-us/training/modules/implement-cicd-sql-database-projects/08-exercise-implement-cicd-sql-database-projects)
