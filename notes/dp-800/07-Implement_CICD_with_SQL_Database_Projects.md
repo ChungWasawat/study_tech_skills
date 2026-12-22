@@ -409,23 +409,24 @@ dotnet build MyDatabaseProject.sqlproj      # always rebuild after a merge
 - **drift** = the live database no longer matches the project in Git
 - causes:
   - someone ran `ALTER` directly (emergency hotfix) and never added it to the project
-  - monitoring tools / ORMs creating their own objects
-  - a deployment that partly failed
-- why it's dangerous: the next deployment makes the database match the project -> it can remove the hotfix (e.g. a `LoyaltyTier` column added in prod) or fail on data-loss protection in the middle of a release
+  - monitoring tools / ORMs (Object-relational mapping) creating their own objects
+  - manual changes outside the normal workflow
+- why it's dangerous: the next deployment (`.dacpac`) makes the database match the project -> it can remove the hotfix (e.g. a `LoyaltyTier` column added in prod) or fail on data-loss protection in the middle of a release
 - goal: find drift BEFORE deploying, then decide per difference: bring it into the project, or let the deployment remove it
 
 ## [schema comparison](https://learn.microsoft.com/en-us/sql/tools/sql-database-projects/concepts/schema-comparison)
 - compare any two of: live database, project, `.dacpac`
   - database -> project = what changed in the database outside the workflow (drift)
   - project -> database = what the next deployment will do
-- options: ignore whitespace, ignore column order, block on possible data loss...
-- save the comparison settings as a `.scmp` file and commit it -> the whole team runs the same check
-- you choose which differences to apply (import the hotfix index into the project, ignore the monitoring tool's temp table)
+- schema comparison options: ignore whitespace, ignore column order, block on possible data loss...
+- save the comparison settings (source, target, comparison options, excluded object type) as a `.scmp` file and commit it -> the whole team runs the same check
+- you choose which differences to apply 
+  - graphical interface in visual studio and visual studio code lets you cherry-pick: (import the hotfix index into the project, ignore the monitoring tool's temp table)
 
 ## automate drift detection
 - idea: extract the live schema into the project folder as files -> if Git shows changed files, the database has drifted
 ```
-# one file per object, same layout as the project
+# one file per object, same layout as the project (pull live schema into files)
 sqlpackage /Action:Extract /SourceConnectionString:"{connection string}" \
   /TargetFile:MyDatabaseProject /p:ExtractTarget=SchemaObjectType
 git status --porcelain | wc -l     # changed files = drift (0 = in sync)
@@ -433,14 +434,17 @@ git status --porcelain | wc -l     # changed files = drift (0 = in sync)
 - run it in a clean checkout / temp folder: `Extract` overwrites files
 
 ## review before deploying
-```
+```Bash
+# deployment script
 dotnet build MyProject.sqlproj
 sqlpackage /Action:Script /SourceFile:bin/Debug/MyProject.dacpac /TargetConnectionString:"{cs}" /DeployScriptPath:Deployment.sql
+# deployment report
 sqlpackage /Action:DeployReport /SourceFile:bin/Debug/MyProject.dacpac /TargetConnectionString:"{cs}" /OutputPath:report.xml
 ```
 - `Deployment.sql` = saved as a pipeline artifact -> an approver reads exactly what will run in production
-- DeployReport lists operations `Create`, `Alter`, `Drop`, `TableDataMotion` (table rebuilt with data copied, slow on big tables) -> a pipeline step can fail or ask for approval when it sees `Drop` or data motion
-```
+  - see every `ALTER`, `CREATE`, `DROP` that deployment would execute
+- DeployReport lists operations `Create`, `Alter`, `Drop`, `TableDataMotion` (table rebuilt with data copied, slow on big tables) -> a pipeline step (after parsing XML in) can fail or ask for approval when it sees `Drop` or data motion (high impact events)
+```XML
 <DeploymentReport xmlns="http://schemas.microsoft.com/sqlserver/dac/DeployReport/2012/02">
     <Alerts />
     <Operations>
@@ -455,9 +459,9 @@ sqlpackage /Action:DeployReport /SourceFile:bin/Debug/MyProject.dacpac /TargetCo
 ```
 
 ## DacpacVerify
-- compares two `.dacpac` files (not a database): objects, pre/post scripts, SQLCMD variables, references, properties
-- use: prove an SSDT -> SDK-style conversion produced the same package; check that a pipeline built what you expected
-```
+- compares two `.dacpac` files and reports differences (not a database): database objects, pre/post scripts, SQLCMD variables, database references, properties
+- use: prove an SSDT -SQL Server Data Tools -> SDK-style conversion produced the same package; check that a pipeline built expected artifact
+```Bash
 dotnet tool install -g microsoft.dacpacverify
 dacpacverify before.dacpac after.dacpac
 ```
@@ -465,7 +469,7 @@ dacpacverify before.dacpac after.dacpac
 | tool | compares | question it answers |
 | --- | --- | --- |
 | schema compare | project / dacpac / database, any pair | what's different, and apply selectively |
-| SqlPackage Extract + git status | database vs project files | has prod drifted? (automatable) |
+| SqlPackage Extract (pull) + git status | database vs project files | has prod drifted? (automatable) |
 | SqlPackage Script / DeployReport | dacpac vs database | what will this deployment do? |
 | DacpacVerify | dacpac vs dacpac | are two builds equivalent? |
 
