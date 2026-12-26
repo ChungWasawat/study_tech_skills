@@ -58,7 +58,11 @@ flowchart LR
 ## [Microsoft Foundry Models](https://learn.microsoft.com/en-us/azure/ai-foundry/concepts/foundry-models-overview)
 - Azure's model catalog: text, embedding, reasoning, multimodal models from Microsoft, OpenAI and others
 - shows capabilities, benchmarks, versions, lifecycle status (preview, GA, retirement date) -> evaluate before you connect SQL to a model
-- choose by: data type/format, performance + scale, language/modality, deployment options + lifecycle (a model retiring next year = migration work)
+- choose by:
+  - data type/format
+  - performance + scale
+  - language/modality
+  - deployment options + lifecycle (a model retiring next year = migration work)
 
 # Module 3
 ## [external models](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-external-model-transact-sql)
@@ -250,10 +254,10 @@ END;
 - `AI_GENERATE_CHUNKS` returns `chunk`, `chunk_order`, `chunk_offset`, `chunk_length`; `CHUNK_SIZE` is in characters (lesson's sample output of 2 short chunks doesn't match size 500)
 - lesson's `UPDATE` had no `WHERE` -> re-embeds every row every run (cost) -> added `WHERE embedding IS NULL`
 - calling the model synchronously in a trigger slows every write -> mark rows and embed later
-- `ALTER EXTERNAL MODEL` example is mine (lesson had no syntax) -> check docs
+- `ALTER EXTERNAL MODEL` check docs again for syntax
 - `PARAMETERS '{"dimensions":<n>}'` must be a number matching `VECTOR(n)`
 - larger models don't use more tokens for the same text; they cost more per token
-- batching + throttling advice is mine, not in the lesson
+- batching + throttling is extra not in lesson
 
 # Exercise
 [exercise](https://learn.microsoft.com/en-us/training/modules/design-implement-models-embeddings-with-sql/06-exercise-generate-update-embeddings-sql)
