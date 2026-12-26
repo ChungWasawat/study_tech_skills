@@ -45,8 +45,13 @@ flowchart LR
 - precision vs recall:
   - precision = how many returned results are relevant -> full-text is more precise
   - recall = how many of the relevant items were found -> vector finds more (discovery)
-- data needed: full-text needs a full-text index; vector needs embeddings stored in `VECTOR` columns (+ an embedding model to embed the query)
-- performance: full-text index lookups are fast; vector cost grows with the number of vectors, and depends on exact vs approximate search; hybrid does both, so it's slower than either
+- data needed:
+  - full-text needs a full-text index
+  - vector needs embeddings stored in `VECTOR` columns (+ an embedding model to embed the query)
+- performance:
+  - full-text index lookups are fast
+  - vector cost grows with the number of vectors, and depends on exact vs approximate search
+  - hybrid does both, so it's slower than either
 - hybrid exists because each method's weakness is the other's strength
 
 ## Reciprocal Rank Fusion (RRF)
