@@ -170,7 +170,7 @@ CREATE TABLE dbo.Products
 
 | metric | measures | range | note |
 | --- | --- | --- | --- |
-| cosine | angle between vectors, ignores length | 0 (same direction) to 2 (opposite) | default choice for text embeddings |
+| cosine | angle between vectors, ignores length | 0 (same direction) to 2 (opposite) | COMMON choice for text embeddings |
 | euclidean | straight-line distance, includes length | 0 to ∞ | when magnitude carries meaning |
 | dot | sum of element products | SQL returns the NEGATIVE dot product | so smaller still = more similar |
 
@@ -195,24 +195,38 @@ flowchart LR
 
 - **recall** = share of the true nearest neighbors that ANN returned (0.95 = found 95% of the real top results)
 ```
+-- exact: distance to every row, smallest first
 DECLARE @query VECTOR(1536) = '[0.1, 0.2, ...]';   -- placeholder, normally from AI_GENERATE_EMBEDDINGS
 
--- exact: distance to every row, smallest first
 SELECT TOP 10 ProductID, Name,
     VECTOR_DISTANCE('cosine', @query, DescriptionVector) AS Distance
 FROM dbo.Products
 ORDER BY Distance;
 
 -- approximate: build the index once
+-- create index
 CREATE VECTOR INDEX idx_Products_DescriptionVector
 ON dbo.Products(DescriptionVector)
 WITH (METRIC = 'cosine', TYPE = 'DiskANN');
+
+DECLARE @query VECTOR(1536) = '[0.1, 0.2, ...]';   -- placeholder, normally from AI_GENERATE_EMBEDDINGS
+
+SELECT t.ProductID, t.Name, s.distance
+FROM VECTOR_SEARCH(
+    TABLE = dbo.Products AS t,
+    COLUMN = DescriptionVector,
+    SIMILAR_TO = @query,
+    METRIC = 'cosine',
+    TOP_N = 10
+) AS s
+ORDER BY s.distance;
 ```
 
 ## vector index limitations (preview)
-- table needs a single-column integer primary key (clustered)
+specific requirements of SQL server for vector indexes
+- table needs a single-column integer primary key (with clustered index)
 - the table becomes **read-only** while the index exists -> to change data: drop index, modify, recreate
-- no partitioning
+- no partitioning for vector indexes
 - Azure SQL DB / Fabric SQL: `ALLOW_STALE_VECTOR_INDEX = ON` allows writes, but new/changed rows aren't in the index until it's rebuilt (not available in SQL Server 2025)
 - so: frequently changing table -> use exact search (maybe with filters) until data is stable, then add the index
 
@@ -253,6 +267,9 @@ ORDER BY VECTOR_DISTANCE('cosine', @searchVector, DescriptionVector);
 - approximate search using the vector index -> for large tables
 - table-valued: returns the table's columns (through the alias) + a `distance` column
 ```
+DECLARE @searchVector VECTOR(1536);
+SELECT @searchVector = AI_GENERATE_EMBEDDINGS('lightweight hiking boots' USE MODEL MyEmbeddingModel);
+
 SELECT t.ProductID, t.Name, s.distance
 FROM VECTOR_SEARCH(
     TABLE = dbo.Products AS t,
@@ -263,8 +280,9 @@ FROM VECTOR_SEARCH(
 ) AS s
 ORDER BY s.distance;
 ```
-- **post-filtering trap**: the index first finds the TOP_N nearest neighbors, THEN your `WHERE` is applied -> if only 1 of the 10 neighbors is in category 5, you get 1 row (or 0), even though category 5 has many good matches further down
-- workaround: ask for more candidates, filter, then keep 10 -> better, still not guaranteed
+- **post-filtering trap**: the index first finds the TOP_N nearest neighbors, THEN your `WHERE` is applied
+  - if only 1 of the first 10 neighbors is in category 5, you get 1 row (or 0), even though category 5 has many good matches further down (not in first group of neighbors)
+- workaround: ask for more candidates from top_n = 5 to top_n = 50, filter, then keep 10 -> better, still not guaranteed
 ```
 SELECT TOP 10 t.ProductID, t.Name, s.distance
 FROM VECTOR_SEARCH(
@@ -280,11 +298,15 @@ ORDER BY s.distance;
 
 ## VECTOR_NORMALIZE / VECTOR_NORM / VECTORPROPERTY
 - normalize = scale a vector to length 1 (direction unchanged). many embedding models already output normalized vectors; normalize yourself if a model doesn't, so cosine/dot behave consistently
+  - norm types
+    - norm2: Euclidean norm (most common)
+    - norm1: Sum of absolute values
+    - norminf: Maximum absolute value
 ```
-DECLARE @v VECTOR(3) = '[3, 4, 0]';
-SELECT VECTOR_NORMALIZE(@v, 'norm2');      -- [0.6, 0.8, 0.0]   norm types: norm2 / norm1 / norminf
-SELECT VECTOR_NORM(@v, 'norm2');           -- 5.0 = length of the vector
-SELECT VECTORPROPERTY(@v, 'Dimensions');   -- 3   ('BaseType' -> float)
+DECLARE @v VECTOR(3) = '[3, 4, 0, 0, 0, 0]';
+SELECT VECTOR_NORMALIZE(@v, 'norm2');      -- [0.6, 0.8, 0.0, 0.0, 0.0, 0.0]   
+SELECT VECTOR_NORM(@v, 'norm2');           -- 5.0 = length of the vector (magnitude)
+SELECT VECTORPROPERTY(@v, 'Dimensions');   -- 6   ('BaseType' -> float)
 ```
 - `VECTORPROPERTY` is mainly for debugging: "dimension mismatch" errors usually mean the query was embedded with a different model than the stored data
 
@@ -297,10 +319,11 @@ SELECT VECTORPROPERTY(@v, 'Dimensions');   -- 3   ('BaseType' -> float)
 
 # Module 6
 ## hybrid search pattern
-- run full-text and vector search on the same query text, rank each result list, merge with RRF
-  - full-text side: `FREETEXTTABLE` / `CONTAINSTABLE` -> rank by `RANK` (higher = better)
-  - vector side: `VECTOR_DISTANCE` / `VECTOR_SEARCH` -> rank by distance (lower = better)
-- `RRF_score = 1/(k + rank_fulltext) + 1/(k + rank_vector)` -> no score normalization needed
+- run full-text and vector search on the same query text in parallel, rank each result list, merge with RRF
+  - full-text side: use whether `FREETEXTTABLE` or `CONTAINSTABLE` -> rank by `RANK` -BM25 relevance (higher = better)
+  - vector side: use whether `VECTOR_DISTANCE` or `VECTOR_SEARCH` -> rank by distance (lower = better)
+- `RRF_score = 1/(k + rank_fulltext) + 1/(k + rank_vector)` -> no score normalization needed, both are equally treated
+  - common `k` value is 60
 - structure of the query: 3 CTEs
   1. `keyword_search`: top N by full-text rank, with a rank number
   2. `vector_search`: top N by distance, with a rank number
