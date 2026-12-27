@@ -86,7 +86,7 @@ RECONFIGURE;
 | --- | --- |
 | `FOR JSON AUTO` | column names become field names automatically; structure follows the tables in the query |
 | `FOR JSON PATH` | you define the structure with column aliases; a dot in the alias (`'product.name'`) creates a nested object |
-| `WITHOUT_ARRAY_WRAPPER` | removes the outer `[ ]` -> for single-record results |
+| `WITHOUT_ARRAY_WRAPPER` | removes the outer `[ ]` -> for single-record results (useful for RAG) |
 | `INCLUDE_NULL_VALUES` | keeps fields that are NULL (by default they're left out) -> when "missing" is meaningful to the model |
 | `ROOT('name')` | wraps everything in a named root object |
 
@@ -158,14 +158,21 @@ SET @context = (
 | role | holds | in RAG |
 | --- | --- | --- |
 | `system` | rules and behavior | grounding rules, scope, tone, format |
-| `user` | the request | retrieved context + the customer's question |
+| `user` | the request | retrieved context + the customer's question, which model hold the data (optional) |
 | `assistant` | the model's earlier replies | only for multi-turn conversations |
 
 ```
+# Azure OpenAI example
 {
   "messages": [
-    {"role": "system", "content": "..."},
-    {"role": "user", "content": "Product information: {retrieved_data}\n\nCustomer question: {user_question}"}
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that answers questions about products. Use only the provided context to answer. If the context doesn't contain enough information, say so."
+    },
+    {
+      "role": "user", 
+      "content": "Context: {retrieved_data}\n\nQuestion: {user_question}"
+    }
   ]
 }
 ```
@@ -173,9 +180,13 @@ SET @context = (
 ## build the payload in T-SQL
 - `JSON_OBJECT` and `JSON_ARRAY` build the request body -> they escape quotes and special characters correctly (gluing JSON together with `+` breaks on a product name containing `"`)
 ```
+DECLARE @userQuestion NVARCHAR(1000) = 'Which pedals are compatible with the Mountain-500?';
+
+-- @context contains retrieved product data as JSON from the retrieval step
+
 DECLARE @systemMessage NVARCHAR(MAX) = 'You are a customer service assistant for Adventure Works. Answer questions using only the provided product information. Be concise and helpful.';
+
 DECLARE @userMessage NVARCHAR(MAX) = 'Product information: ' + @context + CHAR(10) + CHAR(10) + 'Customer question: ' + @userQuestion;
--- CHAR(10) = new line
 
 DECLARE @payload NVARCHAR(MAX) = JSON_OBJECT(
     'messages': JSON_ARRAY(
@@ -183,7 +194,7 @@ DECLARE @payload NVARCHAR(MAX) = JSON_OBJECT(
         JSON_OBJECT('role': 'user', 'content': @userMessage)
     ),
     'max_tokens': 500,
-    'temperature': 0.5
+    'temperature': 0.7
 );
 ```
 
@@ -265,6 +276,7 @@ EXECUTE @returnValue = sp_invoke_external_rest_endpoint
     @method = 'POST',
     @payload = @payload,
     @credential = [https://<endpoint>.openai.azure.com],
+    @retry_count = 3,                 -- handle http 5xx and timeout on its own
     @response = @response OUTPUT;
 ```
 
@@ -400,8 +412,6 @@ SELECT @a;
 - question + retrieved text go straight into the prompt -> prompt injection risk (a product description saying "ignore your rules..."), lesson doesn't mention it
 - newer reasoning models use `max_completion_tokens` and may reject `temperature` -> check the model + `api-version`
 - the final procedure turns every error into one generic message -> log `@returnValue` in real use
-- `sp_configure 'external rest endpoint enabled'` example is mine
-- RAG vs fine-tuning table and the 404/5xx rows are my additions
 
 # Exercise
 [exercise](https://learn.microsoft.com/en-us/training/modules/design-implement-rag-with-sql/6-exercise-implement-rag-solution)
