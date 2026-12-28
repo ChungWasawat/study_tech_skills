@@ -721,7 +721,7 @@ ALTER EVENT STREAMING GROUP MyOrderStream ADD TABLE dbo.Orders;
 | run code when a row changes (real time response), current values are enough | Change Tracking + Functions SQL trigger | light, serverless, little setup |
 | sub-second, high volume, many consumers, real-time analytics | Change Event Streaming | push to Event Hubs, no polling |
 | audit AND real-time notifications | CDC + Functions trigger together | each solves one part |
-| low-code workflow (send email, update CRM) | Logic Apps SQL connector | no code |
+| low-code/no-code, orchestrate a complex workflow, connect to external services email, Teams, CRM etc| Logic Apps SQL connector | no code |
 
 ## note
 - DAB `graphql.operation` (query/mutation) only applies to stored procedures; tables get queries + mutations from their permissions
